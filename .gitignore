@@ -1,0 +1,13 @@
+build_test
+build_test.exe
+build_test_san
+build_bench
+build_bench.exe
+test_megh
+test_megh.exe
+bench_arena
+bench_arena.exe
+*.o
+*.obj
+*.exe
+megh_test_tmp.txt

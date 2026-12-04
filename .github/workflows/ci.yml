@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  linux-gcc-clang:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [ gcc, clang ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Test with ASan + UBSan (${{ matrix.cc }})
+        run: |
+          ${{ matrix.cc }} -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude src/megh_core.c src/megh_os.c tests/test_megh.c -pthread -o test_megh
+          ./test_megh
+      - name: Run Arena Benchmark (${{ matrix.cc }})
+        run: |
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/megh_core.c src/megh_os.c examples/bench_arena.c -pthread -o bench_arena
+          ./bench_arena
+
+  windows-mingw:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Test (MinGW GCC)
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/megh_core.c src/megh_os.c tests/test_megh.c -o test_megh.exe
+          .\test_megh.exe
