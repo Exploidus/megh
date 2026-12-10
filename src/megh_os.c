@@ -1,5 +1,10 @@
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#if !defined(_WIN32)
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #endif
 
 #include "megh.h"
@@ -15,8 +20,13 @@
 #endif
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 /* 
@@ -381,4 +391,512 @@ void megh_chan_close(MeghChan *chan) {
     pthread_cond_broadcast(&chan->not_full);
     pthread_mutex_unlock(&chan->lock);
 #endif
+}
+
+/*
+ * Virtual-Memory Backed Arena (mmap / VirtualAlloc)
+ */
+
+static size_t megh__os_page_size(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwPageSize ? (size_t)si.dwPageSize : 4096;
+#else
+    long ps = sysconf(_SC_PAGESIZE);
+    return ps > 0 ? (size_t)ps : 4096;
+#endif
+}
+
+MeghVmArena *megh_vm_arena_create(size_t reserve_size) {
+    size_t ps = megh__os_page_size();
+    size_t cap = MEGH_ALIGN_UP(reserve_size ? reserve_size : ps * 16, ps);
+    uint8_t *base = NULL;
+#ifdef _WIN32
+    base = (uint8_t *)VirtualAlloc(NULL, cap, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    void *p = mmap(NULL, cap, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) {
+        base = (uint8_t *)p;
+    }
+#endif
+    if (!base) {
+        return NULL;
+    }
+    MeghVmArena *arena = (MeghVmArena *)calloc(1, sizeof(MeghVmArena));
+    if (!arena) {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, cap);
+#endif
+        return NULL;
+    }
+    arena->base = base;
+    arena->reserved = cap;
+    arena->page_size = ps;
+    return arena;
+}
+
+void megh_vm_arena_destroy(MeghVmArena *arena) {
+    if (!arena) {
+        return;
+    }
+    if (arena->base) {
+#ifdef _WIN32
+        VirtualFree(arena->base, 0, MEM_RELEASE);
+#else
+        munmap(arena->base, arena->reserved);
+#endif
+    }
+    free(arena);
+}
+
+void *megh_vm_arena_alloc(MeghVmArena *arena, size_t size, size_t align) {
+    if (!arena || !arena->base || size == 0) {
+        return NULL;
+    }
+    if (align == 0 || (align & (align - 1)) != 0) {
+        align = sizeof(void *);
+    }
+    size_t aligned = MEGH_ALIGN_UP(arena->used, align);
+    if (aligned > arena->reserved || size > arena->reserved - aligned) {
+        return NULL;
+    }
+    size_t new_used = aligned + size;
+    if (new_used > arena->committed) {
+        size_t new_commit = MEGH_ALIGN_UP(new_used, arena->page_size);
+        if (new_commit > arena->reserved) {
+            new_commit = arena->reserved;
+        }
+#ifdef _WIN32
+        if (!VirtualAlloc(arena->base + arena->committed,
+                          new_commit - arena->committed,
+                          MEM_COMMIT, PAGE_READWRITE)) {
+            return NULL;
+        }
+#else
+        if (mprotect(arena->base + arena->committed,
+                     new_commit - arena->committed,
+                     PROT_READ | PROT_WRITE) != 0) {
+            return NULL;
+        }
+#endif
+        arena->committed = new_commit;
+    }
+    void *ptr = arena->base + aligned;
+    memset(ptr, 0, size);
+    arena->used = new_used;
+    return ptr;
+}
+
+void megh_vm_arena_reset(MeghVmArena *arena) {
+    if (arena) {
+        arena->used = 0;
+    }
+}
+
+/*
+ * Fixed Worker Thread Pool
+ */
+
+typedef struct MeghPoolTask {
+    MeghTaskFn fn;
+    void *arg;
+} MeghPoolTask;
+
+struct MeghThreadPool {
+    MeghChan *queue;
+    MeghThread **workers;
+    size_t num_workers;
+    size_t pending;
+#ifdef _WIN32
+    SRWLOCK lock;
+    CONDITION_VARIABLE idle_cv;
+#else
+    pthread_mutex_t lock;
+    pthread_cond_t idle_cv;
+#endif
+};
+
+static void *megh__pool_worker(void *arg) {
+    MeghThreadPool *pool = (MeghThreadPool *)arg;
+    void *raw = NULL;
+    while (megh_chan_recv(pool->queue, &raw)) {
+        MeghPoolTask *task = (MeghPoolTask *)raw;
+        if (task) {
+            if (task->fn) {
+                task->fn(task->arg);
+            }
+            free(task);
+        }
+#ifdef _WIN32
+        AcquireSRWLockExclusive(&pool->lock);
+        if (pool->pending > 0) {
+            pool->pending--;
+        }
+        if (pool->pending == 0) {
+            WakeAllConditionVariable(&pool->idle_cv);
+        }
+        ReleaseSRWLockExclusive(&pool->lock);
+#else
+        pthread_mutex_lock(&pool->lock);
+        if (pool->pending > 0) {
+            pool->pending--;
+        }
+        if (pool->pending == 0) {
+            pthread_cond_broadcast(&pool->idle_cv);
+        }
+        pthread_mutex_unlock(&pool->lock);
+#endif
+    }
+    return NULL;
+}
+
+MeghThreadPool *megh_pool_exec_create(size_t num_workers, size_t queue_cap) {
+    if (num_workers == 0) {
+        num_workers = 1;
+    }
+    if (queue_cap == 0) {
+        queue_cap = 64;
+    }
+    MeghThreadPool *pool = (MeghThreadPool *)calloc(1, sizeof(MeghThreadPool));
+    if (!pool) {
+        return NULL;
+    }
+    pool->queue = megh_chan_create(queue_cap);
+    pool->workers = (MeghThread **)calloc(num_workers, sizeof(MeghThread *));
+    if (!pool->queue || !pool->workers) {
+        megh_chan_destroy(pool->queue);
+        free(pool->workers);
+        free(pool);
+        return NULL;
+    }
+    pool->num_workers = num_workers;
+#ifdef _WIN32
+    InitializeSRWLock(&pool->lock);
+    InitializeConditionVariable(&pool->idle_cv);
+#else
+    pthread_mutex_init(&pool->lock, NULL);
+    pthread_cond_init(&pool->idle_cv, NULL);
+#endif
+    for (size_t i = 0; i < num_workers; i++) {
+        pool->workers[i] = megh_thread_spawn(megh__pool_worker, pool);
+    }
+    return pool;
+}
+
+bool megh_pool_exec_submit(MeghThreadPool *pool, MeghTaskFn fn, void *arg) {
+    if (!pool || !fn) {
+        return false;
+    }
+    MeghPoolTask *task = (MeghPoolTask *)malloc(sizeof(MeghPoolTask));
+    if (!task) {
+        return false;
+    }
+    task->fn = fn;
+    task->arg = arg;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&pool->lock);
+    pool->pending++;
+    ReleaseSRWLockExclusive(&pool->lock);
+#else
+    pthread_mutex_lock(&pool->lock);
+    pool->pending++;
+    pthread_mutex_unlock(&pool->lock);
+#endif
+    if (!megh_chan_send(pool->queue, task)) {
+#ifdef _WIN32
+        AcquireSRWLockExclusive(&pool->lock);
+        pool->pending--;
+        ReleaseSRWLockExclusive(&pool->lock);
+#else
+        pthread_mutex_lock(&pool->lock);
+        pool->pending--;
+        pthread_mutex_unlock(&pool->lock);
+#endif
+        free(task);
+        return false;
+    }
+    return true;
+}
+
+void megh_pool_exec_wait(MeghThreadPool *pool) {
+    if (!pool) {
+        return;
+    }
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&pool->lock);
+    while (pool->pending > 0) {
+        SleepConditionVariableSRW(&pool->idle_cv, &pool->lock, INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&pool->lock);
+#else
+    pthread_mutex_lock(&pool->lock);
+    while (pool->pending > 0) {
+        pthread_cond_wait(&pool->idle_cv, &pool->lock);
+    }
+    pthread_mutex_unlock(&pool->lock);
+#endif
+}
+
+void megh_pool_exec_destroy(MeghThreadPool *pool) {
+    if (!pool) {
+        return;
+    }
+    megh_pool_exec_wait(pool);
+    megh_chan_close(pool->queue);
+    for (size_t i = 0; i < pool->num_workers; i++) {
+        megh_thread_join(pool->workers[i]);
+    }
+#ifndef _WIN32
+    pthread_mutex_destroy(&pool->lock);
+    pthread_cond_destroy(&pool->idle_cv);
+#endif
+    megh_chan_destroy(pool->queue);
+    free(pool->workers);
+    free(pool);
+}
+
+/*
+ * Cross-Platform Subprocess & Directory Traversal
+ */
+
+bool megh_proc_run(const char *const *argv, MeghArena *arena,
+                   MeghStr8 *out_stdout, int *out_exit_code) {
+    if (!argv || !argv[0]) {
+        return false;
+    }
+    if (out_stdout) {
+        *out_stdout = (MeghStr8){NULL, 0};
+    }
+    if (out_exit_code) {
+        *out_exit_code = -1;
+    }
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa = {sizeof(SECURITY_ATTRIBUTES), NULL, TRUE};
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        return false;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    size_t cmd_len = 1;
+    for (size_t i = 0; argv[i]; i++) {
+        cmd_len += strlen(argv[i]) + 4;
+    }
+    char *cmdline = (char *)calloc(1, cmd_len);
+    if (!cmdline) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        return false;
+    }
+    size_t pos = 0;
+    for (size_t i = 0; argv[i]; i++) {
+        if (i > 0) {
+            cmdline[pos++] = ' ';
+        }
+        bool need_quote = strchr(argv[i], ' ') != NULL || argv[i][0] == '\0';
+        if (need_quote) {
+            cmdline[pos++] = '"';
+        }
+        size_t alen = strlen(argv[i]);
+        memcpy(cmdline + pos, argv[i], alen);
+        pos += alen;
+        if (need_quote) {
+            cmdline[pos++] = '"';
+        }
+    }
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    free(cmdline);
+    CloseHandle(wr);
+    if (!ok) {
+        CloseHandle(rd);
+        return false;
+    }
+
+    size_t cap = 4096, total = 0;
+    char *buf = (char *)malloc(cap);
+    if (buf) {
+        DWORD n = 0;
+        while (ReadFile(rd, buf + total, (DWORD)(cap - total - 1), &n, NULL) && n > 0) {
+            total += (size_t)n;
+            if (cap - total < 1024) {
+                char *nb = (char *)realloc(buf, cap * 2);
+                if (!nb) {
+                    break;
+                }
+                buf = nb;
+                cap *= 2;
+            }
+        }
+    }
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (out_exit_code) {
+        *out_exit_code = (int)code;
+    }
+    if (out_stdout && arena && buf) {
+        uint8_t *copy = (uint8_t *)megh_arena_alloc(arena, total + 1);
+        if (copy) {
+            memcpy(copy, buf, total);
+            copy[total] = '\0';
+            *out_stdout = (MeghStr8){copy, total};
+        }
+    }
+    free(buf);
+    return true;
+#else
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t cap = 4096, total = 0;
+    char *buf = (char *)malloc(cap);
+    if (buf) {
+        ssize_t n;
+        while ((n = read(pfd[0], buf + total, cap - total - 1)) > 0) {
+            total += (size_t)n;
+            if (cap - total < 1024) {
+                char *nb = (char *)realloc(buf, cap * 2);
+                if (!nb) {
+                    break;
+                }
+                buf = nb;
+                cap *= 2;
+            }
+        }
+    }
+    close(pfd[0]);
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        free(buf);
+        return false;
+    }
+    if (out_exit_code) {
+        *out_exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+    if (out_stdout && arena && buf) {
+        uint8_t *copy = (uint8_t *)megh_arena_alloc(arena, total + 1);
+        if (copy) {
+            memcpy(copy, buf, total);
+            copy[total] = '\0';
+            *out_stdout = (MeghStr8){copy, total};
+        }
+    }
+    free(buf);
+    return true;
+#endif
+}
+
+MeghVec(MeghDirEntry) megh_dir_list(MeghArena *arena, const char *path,
+                                    bool *out_ok) {
+    if (out_ok) {
+        *out_ok = false;
+    }
+    if (!arena || !path) {
+        return NULL;
+    }
+    MeghVec(MeghDirEntry) entries = NULL;
+#ifdef _WIN32
+    size_t plen = strlen(path);
+    char *pattern = (char *)megh_arena_alloc(arena, plen + 4);
+    if (!pattern) {
+        return NULL;
+    }
+    snprintf(pattern, plen + 4, "%s\\*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+            continue;
+        }
+        size_t nlen = strlen(fd.cFileName);
+        char *name_copy = (char *)megh_arena_alloc(arena, nlen + 1);
+        if (!name_copy) {
+            FindClose(h);
+            return NULL;
+        }
+        memcpy(name_copy, fd.cFileName, nlen + 1);
+        MeghDirEntry e;
+        e.name = name_copy;
+        e.is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        e.size = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+        megh_vec_push(arena, entries, e);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(path);
+    if (!d) {
+        return NULL;
+    }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        size_t nlen = strlen(de->d_name);
+        char *name_copy = (char *)megh_arena_alloc(arena, nlen + 1);
+        if (!name_copy) {
+            closedir(d);
+            return NULL;
+        }
+        memcpy(name_copy, de->d_name, nlen + 1);
+        size_t full_len = strlen(path) + nlen + 2;
+        char *full = (char *)megh_arena_alloc(arena, full_len);
+        bool is_dir = false;
+        uint64_t fsize = 0;
+        if (full) {
+            snprintf(full, full_len, "%s/%s", path, de->d_name);
+            struct stat st;
+            if (stat(full, &st) == 0) {
+                is_dir = S_ISDIR(st.st_mode);
+                fsize = (uint64_t)st.st_size;
+            }
+        }
+        MeghDirEntry e;
+        e.name = name_copy;
+        e.is_dir = is_dir;
+        e.size = fsize;
+        megh_vec_push(arena, entries, e);
+    }
+    closedir(d);
+#endif
+    if (out_ok) {
+        *out_ok = true;
+    }
+    return entries;
 }
