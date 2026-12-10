@@ -16,11 +16,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build & Test with ASan + UBSan (${{ matrix.cc }})
         run: |
-          ${{ matrix.cc }} -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude src/megh_core.c src/megh_os.c tests/test_megh.c -pthread -o test_megh
+          ${{ matrix.cc }} -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude src/megh_core.c src/megh_os.c src/megh_sock.c src/megh_std.c tests/test_megh.c -pthread -o test_megh
           ./test_megh
+      - name: Build & Test Amalgamated Single-Header (${{ matrix.cc }})
+        run: |
+          python3 scripts/amalgamate.py
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -I. tests/test_amalgamated.c -pthread -o test_amalg
+          ./test_amalg
       - name: Run Arena Benchmark (${{ matrix.cc }})
         run: |
-          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/megh_core.c src/megh_os.c examples/bench_arena.c -pthread -o bench_arena
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/megh_core.c src/megh_os.c src/megh_sock.c src/megh_std.c examples/bench_arena.c -pthread -o bench_arena
           ./bench_arena
 
   windows-mingw:
@@ -29,5 +34,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build & Test (MinGW GCC)
         run: |
-          gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/megh_core.c src/megh_os.c tests/test_megh.c -o test_megh.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/megh_core.c src/megh_os.c src/megh_sock.c src/megh_std.c tests/test_megh.c -lws2_32 -o test_megh.exe
           .\test_megh.exe
+      - name: Build & Test Amalgamated Single-Header (MinGW GCC)
+        run: |
+          python scripts/amalgamate.py
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -I. tests/test_amalgamated.c -lws2_32 -o test_amalg.exe
+          .\test_amalg.exe
