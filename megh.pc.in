@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@CMAKE_INSTALL_FULL_LIBDIR@
+includedir=@CMAKE_INSTALL_FULL_INCLUDEDIR@
+
+Name: megh
+Description: Lightweight C11 systems foundation and concurrency runtime
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lmegh
+Cflags: -I${includedir}

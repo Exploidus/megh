@@ -1,0 +1,15 @@
+{
+  "name": "megh",
+  "version": "0.1.0",
+  "repo": "Exploidus/megh",
+  "description": "Lightweight C11 systems foundation: arenas, pools, channels, sockets, JSON, HTTP/1.1, and OS primitives",
+  "keywords": ["c11", "arena", "systems", "concurrency", "sockets", "single-header"],
+  "license": "MIT",
+  "src": [
+    "include/megh.h",
+    "src/megh_core.c",
+    "src/megh_os.c",
+    "src/megh_sock.c",
+    "src/megh_std.c"
+  ]
+}
