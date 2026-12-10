@@ -1,33 +1,14 @@
 # megh
 
-Minimal C11 systems foundation. Zero external dependencies, works on Linux, Windows, and macOS.
+Zero-dependency C11 foundation library for Linux, Windows, and macOS.
 
-## Modules
+## Single-header usage
 
-- `MeghArena` / `MEGH_SCRATCH_SCOPE`: chunked linear & scoped temp allocators
-- `MeghPool` / `MeghHandle`: generation-indexed handle pool (prevents use-after-free)
-- `MeghStr8`: fat-pointer string slices (`megh_str8_slice`, `megh_str8_fmt`, `megh_str8_trim`)
-- `MeghVec(T)` / `MeghMap`: arena-backed dynamic arrays & open-addressing hash map
-- `MeghRing`: lock-free SPSC ring buffer (`<stdatomic.h>`)
-- `MeghThread` / `MeghChan`: Win32 + POSIX threads and bounded channels
-
-## Build & Test
-
-```sh
-# Linux / macOS (GCC or Clang with ASan + UBSan)
-cc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
-   src/megh_core.c src/megh_os.c tests/test_megh.c -pthread -o build_test && ./build_test
-
-# Windows (MinGW GCC)
-gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
-    src/megh_core.c src/megh_os.c tests/test_megh.c -o build_test.exe && build_test.exe
-```
-
-## Example
+Copy `megh.h` into your project and define `MEGH_IMPLEMENTATION` in one `.c` file:
 
 ```c
+#define MEGH_IMPLEMENTATION
 #include "megh.h"
-#include <stdio.h>
 
 int main(void) {
     MeghArena *arena = megh_arena_create(64 * 1024);
@@ -42,11 +23,44 @@ int main(void) {
 }
 ```
 
+Link `-pthread` on POSIX or `-lws2_32` on Windows.
+
+## Modules
+
+- **Memory**: `MeghArena` / `MEGH_SCRATCH_SCOPE` (chunked linear), `MeghVmArena` (`mmap` / `VirtualAlloc`), `MeghPool` / `MeghHandle` (generation-indexed)
+- **Containers & Strings**: `MeghStr8` (fat-pointer slices), `MeghVec(T)`, `MeghMap` (open-addressing)
+- **Concurrency**: `MeghRing` (lock-free SPSC), `MeghThread`, `MeghChan`, `MeghThreadPool`
+- **Networking**: `MeghSock` (TCP/UDP) and `megh_poll`
+- **OS & App**: `megh_file_*`, `megh_dir_list`, `megh_proc_run`, `megh_json_parse`, `megh_cli_parse`, `MeghHttpRouter`, `MEGH_LOG_*`, `MEGH_TEST_*`
+
+## Build & Test
+
+```sh
+# Make
+make test
+
+# CMake
+cmake -B build && cmake --build build
+
+# clib
+clib install Exploidus/megh
+```
+
+Regenerate `megh.h` after editing `include/` or `src/`:
+
+```sh
+python3 scripts/amalgamate.py
+```
+
 ## Benchmark (`examples/bench_arena.c`)
 
 1,000,000 x 32-byte allocations (Windows MinGW GCC `-O2`):
 
 ```
 malloc/free : 54.14 ms
-Meghil Arena : 10.22 ms (5.30x faster)
+Megh Arena  : 10.22 ms (5.30x faster)
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
