@@ -190,6 +190,211 @@ bool megh_chan_send(MeghChan *chan, void *item);
 bool megh_chan_recv(MeghChan *chan, void **out_item);
 void megh_chan_close(MeghChan *chan);
 
+/*
+ * Cross-Platform TCP/UDP Sockets & Poll Event Loop
+ */
+
+typedef struct MeghSock {
+    uintptr_t fd;
+    bool valid;
+} MeghSock;
+
+#define MEGH_SOCK_INVALID ((MeghSock){(uintptr_t)-1, false})
+
+enum {
+    MEGH_POLL_IN  = 1 << 0,
+    MEGH_POLL_OUT = 1 << 1,
+    MEGH_POLL_ERR = 1 << 2
+};
+
+typedef struct MeghPollFd {
+    MeghSock sock;
+    int events;
+    int revents;
+} MeghPollFd;
+
+bool megh_net_init(void);
+void megh_net_shutdown(void);
+MeghSock megh_tcp_listen(const char *host, uint16_t port, int backlog);
+MeghSock megh_tcp_accept(MeghSock listener);
+MeghSock megh_tcp_connect(const char *host, uint16_t port);
+MeghSock megh_udp_open(const char *bind_host, uint16_t bind_port);
+ptrdiff_t megh_sock_read(MeghSock sock, void *buf, size_t len);
+ptrdiff_t megh_sock_write(MeghSock sock, const void *buf, size_t len);
+ptrdiff_t megh_udp_sendto(MeghSock sock, const char *host, uint16_t port,
+                          const void *buf, size_t len);
+ptrdiff_t megh_udp_recvfrom(MeghSock sock, void *buf, size_t len);
+bool megh_sock_set_nonblocking(MeghSock sock, bool nonblocking);
+uint16_t megh_sock_local_port(MeghSock sock);
+void megh_sock_close(MeghSock sock);
+int megh_poll(MeghPollFd *fds, size_t count, int timeout_ms);
+
+/*
+ * Virtual-Memory Backed Arena (mmap / VirtualAlloc)
+ */
+
+typedef struct MeghVmArena {
+    uint8_t *base;
+    size_t reserved;
+    size_t committed;
+    size_t used;
+    size_t page_size;
+} MeghVmArena;
+
+MeghVmArena *megh_vm_arena_create(size_t reserve_size);
+void megh_vm_arena_destroy(MeghVmArena *arena);
+void *megh_vm_arena_alloc(MeghVmArena *arena, size_t size, size_t align);
+void megh_vm_arena_reset(MeghVmArena *arena);
+
+/*
+ * Fixed Worker Thread Pool
+ */
+
+typedef struct MeghThreadPool MeghThreadPool;
+typedef void (*MeghTaskFn)(void *arg);
+
+MeghThreadPool *megh_pool_exec_create(size_t num_workers, size_t queue_cap);
+bool megh_pool_exec_submit(MeghThreadPool *pool, MeghTaskFn fn, void *arg);
+void megh_pool_exec_wait(MeghThreadPool *pool);
+void megh_pool_exec_destroy(MeghThreadPool *pool);
+
+/*
+ * Arena-Backed JSON & CLI Flag Parsers
+ */
+
+typedef enum MeghJsonType {
+    MEGH_JSON_NULL = 0,
+    MEGH_JSON_BOOL,
+    MEGH_JSON_NUMBER,
+    MEGH_JSON_STRING,
+    MEGH_JSON_ARRAY,
+    MEGH_JSON_OBJECT
+} MeghJsonType;
+
+typedef struct MeghJsonVal MeghJsonVal;
+
+typedef struct MeghJsonKV {
+    MeghStr8 key;
+    MeghJsonVal *val;
+} MeghJsonKV;
+
+struct MeghJsonVal {
+    MeghJsonType type;
+    union {
+        bool boolean;
+        double number;
+        MeghStr8 str;
+        MeghVec(MeghJsonVal *) arr;
+        MeghVec(MeghJsonKV) obj;
+    } as;
+};
+
+MeghJsonVal *megh_json_parse(MeghArena *arena, MeghStr8 input, bool *out_ok);
+const MeghJsonVal *megh_json_get(const MeghJsonVal *obj, const char *key);
+
+typedef struct MeghCliOpt {
+    const char *long_name;
+    char short_name;
+    bool takes_value;
+    const char *value;
+    bool present;
+} MeghCliOpt;
+
+bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
+                    const char **out_err);
+
+/*
+ * Cross-Platform Subprocess & Directory Traversal
+ */
+
+typedef struct MeghDirEntry {
+    const char *name;
+    bool is_dir;
+    uint64_t size;
+} MeghDirEntry;
+
+bool megh_proc_run(const char *const *argv, MeghArena *arena,
+                   MeghStr8 *out_stdout, int *out_exit_code);
+MeghVec(MeghDirEntry) megh_dir_list(MeghArena *arena, const char *path,
+                                    bool *out_ok);
+
+/*
+ * Minimal HTTP/1.1 Parser & Router
+ */
+
+typedef struct MeghHttpReq {
+    MeghStr8 method;
+    MeghStr8 path;
+    MeghStr8 version;
+    MeghMap *headers;
+    MeghStr8 body;
+} MeghHttpReq;
+
+bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
+                             MeghHttpReq *out_req);
+
+typedef void (*MeghHttpHandler)(const MeghHttpReq *req, MeghArena *arena,
+                                MeghStr8 *out_status, MeghStr8 *out_body,
+                                void *user_data);
+
+typedef struct MeghHttpRouter MeghHttpRouter;
+
+MeghHttpRouter *megh_http_router_create(MeghArena *arena);
+void megh_http_route(MeghHttpRouter *router, const char *method,
+                     const char *path, MeghHttpHandler handler,
+                     void *user_data);
+bool megh_http_dispatch(const MeghHttpRouter *router, const MeghHttpReq *req,
+                        MeghArena *arena, MeghStr8 *out_response);
+
+/*
+ * Structured Logger & Test Runner Macros
+ */
+
+typedef enum MeghLogLevel {
+    MEGH_LOG_DEBUG = 0,
+    MEGH_LOG_INFO,
+    MEGH_LOG_WARN,
+    MEGH_LOG_ERROR
+} MeghLogLevel;
+
+void megh_log_set_level(MeghLogLevel level);
+void megh_log(MeghLogLevel level, const char *file, int line, const char *fmt,
+              ...);
+
+#define MEGH_LOG_DEBUG(...) megh_log(MEGH_LOG_DEBUG, __FILE__, __LINE__, __VA_ARGS__)
+#define MEGH_LOG_INFO(...)  megh_log(MEGH_LOG_INFO, __FILE__, __LINE__, __VA_ARGS__)
+#define MEGH_LOG_WARN(...)  megh_log(MEGH_LOG_WARN, __FILE__, __LINE__, __VA_ARGS__)
+#define MEGH_LOG_ERROR(...) megh_log(MEGH_LOG_ERROR, __FILE__, __LINE__, __VA_ARGS__)
+
+#define MEGH_TEST_BEGIN()                                                      \
+    int _megh_tests_run = 0;                                                   \
+    int _megh_tests_failed = 0
+
+#define MEGH_TEST(name)                                                        \
+    do {                                                                       \
+        _megh_tests_run++;                                                     \
+        printf("[TEST] %s\n", (name));                                         \
+    } while (0)
+
+#define MEGH_ASSERT(cond)                                                      \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+            _megh_tests_failed++;                                              \
+            return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
+#define MEGH_ASSERT_EQ(a, b) MEGH_ASSERT((a) == (b))
+
+#define MEGH_TEST_SUMMARY()                                                    \
+    do {                                                                       \
+        printf("Summary: %d run, %d failed\n", _megh_tests_run,                \
+               _megh_tests_failed);                                            \
+        if (_megh_tests_failed != 0)                                           \
+            return 1;                                                          \
+    } while (0)
+
 #ifdef __cplusplus
 }
 #endif

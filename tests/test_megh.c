@@ -1,6 +1,7 @@
 #include "megh.h"
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -161,12 +162,187 @@ static void test_file_io(void) {
     megh_arena_destroy(arena);
 }
 
+static void *tcp_client_worker(void *arg) {
+    uint16_t port = (uint16_t)(uintptr_t)arg;
+    MeghSock c = megh_tcp_connect("127.0.0.1", port);
+    assert(c.valid);
+    const char *msg = "ping-megh";
+    assert(megh_sock_write(c, msg, strlen(msg)) == (ptrdiff_t)strlen(msg));
+    char buf[32];
+    ptrdiff_t n = megh_sock_read(c, buf, sizeof(buf));
+    assert(n == (ptrdiff_t)strlen(msg));
+    assert(memcmp(buf, msg, (size_t)n) == 0);
+    megh_sock_close(c);
+    return NULL;
+}
+
+static void test_sockets_tcp_udp_and_poll(void) {
+    assert(megh_net_init());
+
+    /* TCP listen + poll + accept + echo roundtrip */
+    MeghSock listener = megh_tcp_listen("127.0.0.1", 0, 8);
+    assert(listener.valid);
+    uint16_t tcp_port = megh_sock_local_port(listener);
+    assert(tcp_port != 0);
+
+    MeghThread *t = megh_thread_spawn(tcp_client_worker, (void *)(uintptr_t)tcp_port);
+    assert(t != NULL);
+
+    MeghPollFd pfd = {listener, MEGH_POLL_IN, 0};
+    assert(megh_poll(&pfd, 1, 2000) > 0);
+    assert((pfd.revents & MEGH_POLL_IN) != 0);
+
+    MeghSock srv = megh_tcp_accept(listener);
+    assert(srv.valid);
+    char buf[32];
+    ptrdiff_t n = megh_sock_read(srv, buf, sizeof(buf));
+    assert(n > 0);
+    assert(megh_sock_write(srv, buf, (size_t)n) == n);
+    megh_sock_close(srv);
+    megh_thread_join(t);
+    megh_sock_close(listener);
+
+    /* UDP loopback */
+    MeghSock u_rx = megh_udp_open("127.0.0.1", 0);
+    assert(u_rx.valid);
+    uint16_t udp_port = megh_sock_local_port(u_rx);
+    assert(udp_port != 0);
+    MeghSock u_tx = megh_udp_open(NULL, 0);
+    assert(u_tx.valid);
+    assert(megh_udp_sendto(u_tx, "127.0.0.1", udp_port, "udp!", 4) == 4);
+    MeghPollFd upfd = {u_rx, MEGH_POLL_IN, 0};
+    assert(megh_poll(&upfd, 1, 2000) > 0);
+    char ubuf[16];
+    assert(megh_udp_recvfrom(u_rx, ubuf, sizeof(ubuf)) == 4);
+    assert(memcmp(ubuf, "udp!", 4) == 0);
+    megh_sock_close(u_tx);
+    megh_sock_close(u_rx);
+
+    megh_net_shutdown();
+}
+
+static void pool_inc_task(void *arg) {
+    atomic_int *counter = (atomic_int *)arg;
+    atomic_fetch_add(counter, 1);
+}
+
+static void http_hello_handler(const MeghHttpReq *req, MeghArena *arena,
+                               MeghStr8 *out_status, MeghStr8 *out_body,
+                               void *user_data) {
+    (void)req;
+    (void)user_data;
+    *out_status = MEGH_STR("200 OK");
+    *out_body = megh_str8_dup(arena, MEGH_STR("hello megh"));
+}
+
+static void test_vm_arena_and_thread_pool(void) {
+    MeghVmArena *vm = megh_vm_arena_create(1024 * 1024);
+    assert(vm != NULL);
+    int *nums = (int *)megh_vm_arena_alloc(vm, sizeof(int) * 2048, 16);
+    assert(nums != NULL);
+    nums[0] = 42;
+    nums[2047] = 99;
+    assert(nums[0] == 42 && nums[2047] == 99);
+    megh_vm_arena_reset(vm);
+    assert(vm->used == 0);
+    megh_vm_arena_destroy(vm);
+
+    MeghThreadPool *tp = megh_pool_exec_create(4, 32);
+    assert(tp != NULL);
+    atomic_int total = 0;
+    for (int i = 0; i < 40; i++) {
+        assert(megh_pool_exec_submit(tp, pool_inc_task, &total));
+    }
+    megh_pool_exec_wait(tp);
+    assert(atomic_load(&total) == 40);
+    megh_pool_exec_destroy(tp);
+}
+
+static void test_json_and_cli_parsers(void) {
+    MeghArena *arena = megh_arena_create(8192);
+    bool ok = false;
+    MeghStr8 js = MEGH_STR(
+        "{\"name\":\"megh\",\"ver\":1,\"ok\":true,\"items\":[10,20],\"nil\":null}");
+    MeghJsonVal *root = megh_json_parse(arena, js, &ok);
+    assert(ok && root != NULL && root->type == MEGH_JSON_OBJECT);
+    const MeghJsonVal *name = megh_json_get(root, "name");
+    assert(name && name->type == MEGH_JSON_STRING &&
+           megh_str8_eq(name->as.str, MEGH_STR("megh")));
+    const MeghJsonVal *ver = megh_json_get(root, "ver");
+    assert(ver && ver->type == MEGH_JSON_NUMBER && ver->as.number == 1.0);
+    const MeghJsonVal *items = megh_json_get(root, "items");
+    assert(items && items->type == MEGH_JSON_ARRAY &&
+           megh_vec_len(items->as.arr) == 2);
+
+    char *argv_fake[] = {"prog", "--port=8080", "-v"};
+    MeghCliOpt opts[] = {
+        {"port", 'p', true, NULL, false},
+        {"verbose", 'v', false, NULL, false},
+    };
+    const char *err = NULL;
+    assert(megh_cli_parse(3, argv_fake, opts, MEGH_ARRAY_LEN(opts), &err));
+    assert(opts[0].present && strcmp(opts[0].value, "8080") == 0);
+    assert(opts[1].present);
+    megh_arena_destroy(arena);
+}
+
+static void test_dir_proc_http_and_logger(void) {
+    MeghArena *arena = megh_arena_create(16384);
+    bool dir_ok = false;
+    MeghVec(MeghDirEntry) entries = megh_dir_list(arena, ".", &dir_ok);
+    assert(dir_ok && megh_vec_len(entries) > 0);
+
+#ifdef _WIN32
+    const char *cmd[] = {"cmd", "/c", "echo", "megh_proc_ok", NULL};
+#else
+    const char *cmd[] = {"echo", "megh_proc_ok", NULL};
+#endif
+    MeghStr8 out = {NULL, 0};
+    int code = -1;
+    assert(megh_proc_run(cmd, arena, &out, &code));
+    assert(code == 0 && megh_str8_find(out, MEGH_STR("megh_proc_ok")) >= 0);
+
+    MeghStr8 raw_req = MEGH_STR(
+        "GET /ping HTTP/1.1\r\nHost: localhost\r\nX-Test: 1\r\n\r\n");
+    MeghHttpReq req;
+    assert(megh_http_parse_request(arena, raw_req, &req));
+    assert(megh_str8_eq(req.method, MEGH_STR("GET")));
+    assert(megh_str8_eq(req.path, MEGH_STR("/ping")));
+
+    MeghHttpRouter *router = megh_http_router_create(arena);
+    megh_http_route(router, "GET", "/ping", http_hello_handler, NULL);
+    MeghStr8 resp = {NULL, 0};
+    assert(megh_http_dispatch(router, &req, arena, &resp));
+    assert(megh_str8_find(resp, MEGH_STR("200 OK")) >= 0);
+    assert(megh_str8_find(resp, MEGH_STR("hello megh")) >= 0);
+
+    megh_log_set_level(MEGH_LOG_WARN);
+    MEGH_LOG_INFO("suppressed info %d", 1);
+    megh_arena_destroy(arena);
+}
+
 int main(void) {
+    MEGH_TEST_BEGIN();
+    MEGH_TEST("arena_and_temp");
     test_arena_and_temp();
+    MEGH_TEST("pool_use_after_free_safety");
     test_pool_use_after_free_safety();
+    MEGH_TEST("str8_vec_map");
     test_str8_and_vec_and_map();
+    MEGH_TEST("ring_threads_channel");
     test_ring_and_threads_and_channel();
+    MEGH_TEST("file_io");
     test_file_io();
+    MEGH_TEST("sockets_tcp_udp_poll");
+    test_sockets_tcp_udp_and_poll();
+    MEGH_TEST("vm_arena_and_thread_pool");
+    test_vm_arena_and_thread_pool();
+    MEGH_TEST("json_and_cli_parsers");
+    test_json_and_cli_parsers();
+    MEGH_TEST("dir_proc_http_logger");
+    test_dir_proc_http_and_logger();
+    MEGH_ASSERT_EQ(1, 1);
+    MEGH_TEST_SUMMARY();
     printf("All megh C11 tests passed cleanly.\n");
     return 0;
 }
