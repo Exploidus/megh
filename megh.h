@@ -75,12 +75,18 @@ void *megh_arena_alloc_aligned(MeghArena *arena, size_t size, size_t align);
 void *megh_arena_alloc(MeghArena *arena, size_t size);
 void *megh_arena_alloc_zero(MeghArena *arena, size_t size);
 
+static inline void *megh__push_array_fn(MeghArena *arena, size_t elem_size,
+                                        size_t count) {
+    if (count == 0 || elem_size == 0 || count > SIZE_MAX / elem_size) {
+        return NULL;
+    }
+    return megh_arena_alloc_zero(arena, elem_size * count);
+}
+
 #define megh_push_struct(arena, T)                                              \
     ((T *)megh_arena_alloc_zero((arena), sizeof(T)))
 #define megh_push_array(arena, T, count)                                        \
-    (((size_t)(count) == 0 || (size_t)(count) > SIZE_MAX / sizeof(T))           \
-         ? (T *)NULL                                                            \
-         : (T *)megh_arena_alloc_zero((arena), sizeof(T) * (size_t)(count)))
+    ((T *)megh__push_array_fn((arena), sizeof(T), (size_t)(count)))
 
 MeghTemp megh_temp_begin(MeghArena *arena);
 void megh_temp_end(MeghTemp temp);
