@@ -27,6 +27,13 @@ static void test_arena_and_temp(void) {
 
     megh_arena_reset(arena);
     assert(arena->total_used == 0);
+
+    /* Overflow & alignment guards */
+    assert(megh_arena_create(SIZE_MAX) == NULL);
+    assert(megh_arena_alloc(arena, SIZE_MAX - 3) == NULL);
+    assert(megh_push_array(arena, uint64_t, ((size_t)1 << 61) + 2) == NULL);
+    assert(megh_push_array(arena, int, 0) == NULL);
+    assert(megh_arena_alloc_aligned(arena, 8, 24) == NULL);
     megh_arena_destroy(arena);
 }
 
@@ -88,6 +95,18 @@ static void test_str8_and_vec_and_map(void) {
     assert(vec[63] == 630);
     assert(megh_vec_pop(vec) == 630);
     assert(megh_vec_len(vec) == 63);
+
+    MeghVec(int) empty_vec = NULL;
+    assert(megh_vec_pop(empty_vec) == 0);
+    megh_vec_push(arena, empty_vec, 42);
+    assert(megh_vec_pop(empty_vec) == 42);
+    assert(megh_vec_pop(empty_vec) == 0);
+
+    MeghVec(long double) ld_vec = NULL;
+    megh_vec_push(arena, ld_vec, 1.5L);
+    assert(((uintptr_t)ld_vec % 16) == 0);
+
+    assert(megh_map_create(arena, SIZE_MAX) == NULL);
 
     MeghMap *map = megh_map_create(arena, 8);
     for (int i = 0; i < 50; i++) {
@@ -284,7 +303,7 @@ static void test_json_and_cli_parsers(void) {
 
     /* Malformed JSON inputs must fail cleanly */
     const char *bad_json[] = {"", "   ", "{", "{\"a\":}", "[1,2", "\"unterminated",
-                              "{\"a\":1} trailing", "123abc"};
+                              "{\"a\":1} trailing", "123abc", "\"\\u12\""};
     for (size_t i = 0; i < MEGH_ARRAY_LEN(bad_json); i++) {
         bool bad_ok = true;
         MeghJsonVal *bv =
@@ -292,15 +311,24 @@ static void test_json_and_cli_parsers(void) {
         assert(!bad_ok && bv == NULL);
     }
 
-    char *argv_fake[] = {"prog", "--port=8080", "-v"};
+    /* Unicode \uXXXX + UTF-16 surrogate pair decoding */
+    bool uok = false;
+    MeghJsonVal *uval = megh_json_parse(
+        arena, MEGH_STR("\"\\u0041\\u00e9\\uD83D\\uDE00\""), &uok);
+    assert(uok && uval && uval->type == MEGH_JSON_STRING);
+    assert(megh_str8_eq(uval->as.str,
+                        MEGH_STR("A\xc3\xa9\xf0\x9f\x98\x80")));
+
+    char *argv_fake[] = {"prog", "--port=8080", "-vf", "--", "pos.txt"};
     MeghCliOpt opts[] = {
         {"port", 'p', true, NULL, false},
         {"verbose", 'v', false, NULL, false},
+        {"force", 'f', false, NULL, false},
     };
     const char *err = NULL;
-    assert(megh_cli_parse(3, argv_fake, opts, MEGH_ARRAY_LEN(opts), &err));
+    assert(megh_cli_parse(5, argv_fake, opts, MEGH_ARRAY_LEN(opts), &err));
     assert(opts[0].present && strcmp(opts[0].value, "8080") == 0);
-    assert(opts[1].present);
+    assert(opts[1].present && opts[2].present);
     megh_arena_destroy(arena);
 }
 
@@ -342,7 +370,15 @@ static void test_dir_proc_http_and_logger(void) {
     MeghStr8 resp_404 = {NULL, 0};
     assert(!megh_http_dispatch(router, &req_404, arena, &resp_404));
 
-    /* Content-Length & Transfer-Encoding: chunked */
+    /* Query string strips cleanly on route match */
+    MeghHttpReq req_q;
+    assert(megh_http_parse_request(
+        arena, MEGH_STR("GET /ping?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        &req_q));
+    MeghStr8 resp_q = {NULL, 0};
+    assert(megh_http_dispatch(router, &req_q, arena, &resp_q));
+
+    /* Content-Length & Transfer-Encoding: chunked (with trailer) */
     MeghHttpReq req_cl;
     assert(megh_http_parse_request(
         arena,
@@ -354,17 +390,28 @@ static void test_dir_proc_http_and_logger(void) {
     assert(megh_http_parse_request(
         arena,
         MEGH_STR("POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
-                 "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+                 "5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n"),
         &req_chunked));
     assert(megh_str8_eq(req_chunked.body, MEGH_STR("hello world")));
 
-    /* Malformed HTTP requests must fail cleanly */
+    /* Malformed / smuggling HTTP requests must fail cleanly */
     MeghHttpReq bad_req;
     assert(!megh_http_parse_request(arena, MEGH_STR(""), &bad_req));
     assert(!megh_http_parse_request(arena, MEGH_STR("GARBAGE"), &bad_req));
     assert(!megh_http_parse_request(arena, MEGH_STR("GET /onlytwo"), &bad_req));
     assert(!megh_http_parse_request(
         arena, MEGH_STR("GET / HTTP/9.9\r\nHost: a\r\n\r\n"), &bad_req));
+    assert(!megh_http_parse_request(
+        arena, MEGH_STR("POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello"),
+        &bad_req));
+    assert(!megh_http_parse_request(
+        arena,
+        MEGH_STR("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 3\r\n\r\nhello"),
+        &bad_req));
+    assert(!megh_http_parse_request(
+        arena,
+        MEGH_STR("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n0\r\n\r\n"),
+        &bad_req));
     assert(!megh_http_parse_request(
         arena, MEGH_STR("POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\nhi"),
         &bad_req));

@@ -17,6 +17,9 @@ struct MeghArenaChunk {
 
 static MeghArenaChunk *megh__chunk_create(size_t capacity) {
     size_t cap = capacity < 4096 ? 4096 : capacity;
+    if (cap > SIZE_MAX - sizeof(MeghArenaChunk)) {
+        return NULL;
+    }
     MeghArenaChunk *chunk = (MeghArenaChunk *)malloc(sizeof(MeghArenaChunk) + cap);
     if (!chunk) {
         return NULL;
@@ -40,8 +43,8 @@ MeghArena *megh_arena_create(size_t initial_capacity) {
     }
     arena->head = first;
     arena->current = first;
-    arena->default_chunk_size = cap;
-    arena->total_allocated = cap;
+    arena->default_chunk_size = first->capacity;
+    arena->total_allocated = first->capacity;
     arena->total_used = 0;
     return arena;
 }
@@ -70,28 +73,48 @@ void megh_arena_reset(MeghArena *arena) {
     arena->total_used = 0;
 }
 
+static bool megh__chunk_fit(MeghArenaChunk *c, size_t size, size_t a,
+                            size_t *out_aligned_pos) {
+    uintptr_t base = (uintptr_t)c->data;
+    if (c->used > c->capacity) {
+        return false;
+    }
+    uintptr_t cur = base + c->used;
+    if (cur > UINTPTR_MAX - (a - 1)) {
+        return false;
+    }
+    uintptr_t aligned = MEGH_ALIGN_UP(cur, a);
+    size_t aligned_pos = (size_t)(aligned - base);
+    if (aligned_pos > c->capacity || size > c->capacity - aligned_pos) {
+        return false;
+    }
+    *out_aligned_pos = aligned_pos;
+    return true;
+}
+
 void *megh_arena_alloc_aligned(MeghArena *arena, size_t size, size_t align) {
     if (!arena || size == 0) {
         return NULL;
     }
     size_t a = align < sizeof(void *) ? sizeof(void *) : align;
+    if ((a & (a - 1)) != 0 || size > SIZE_MAX - a) {
+        return NULL;
+    }
     MeghArenaChunk *c = arena->current;
-    uintptr_t base = (uintptr_t)c->data;
-    size_t aligned_pos = (size_t)(MEGH_ALIGN_UP(base + c->used, a) - base);
+    size_t aligned_pos = 0;
 
-    if (aligned_pos + size > c->capacity) {
+    if (!megh__chunk_fit(c, size, a, &aligned_pos)) {
         /* Try walking existing next chunks (e.g., after reset) */
         while (c->next) {
             c = c->next;
-            base = (uintptr_t)c->data;
-            aligned_pos = (size_t)(MEGH_ALIGN_UP(base + c->used, a) - base);
-            if (aligned_pos + size <= c->capacity) {
+            if (megh__chunk_fit(c, size, a, &aligned_pos)) {
                 arena->current = c;
                 break;
             }
         }
-        if (aligned_pos + size > c->capacity) {
-            size_t next_cap = MEGH_MAX(arena->default_chunk_size, size + a);
+        if (!megh__chunk_fit(c, size, a, &aligned_pos)) {
+            size_t needed = size + a;
+            size_t next_cap = MEGH_MAX(arena->default_chunk_size, needed);
             MeghArenaChunk *fresh = megh__chunk_create(next_cap);
             if (!fresh) {
                 return NULL;
@@ -100,8 +123,9 @@ void *megh_arena_alloc_aligned(MeghArena *arena, size_t size, size_t align) {
             c = fresh;
             arena->current = fresh;
             arena->total_allocated += fresh->capacity;
-            base = (uintptr_t)c->data;
-            aligned_pos = (size_t)(MEGH_ALIGN_UP(base, a) - base);
+            if (!megh__chunk_fit(c, size, a, &aligned_pos)) {
+                return NULL;
+            }
         }
     }
 
@@ -377,13 +401,16 @@ void *megh__vec_grow(void *vec, MeghArena *arena, size_t elem_size,
     size_t cur_len = vec ? megh_vec_hdr(vec)->len : 0;
     size_t cur_cap = vec ? megh_vec_hdr(vec)->cap : 0;
     MeghArena *a = vec ? megh_vec_hdr(vec)->arena : arena;
-    if (!a) {
+    if (!a || elem_size == 0 || add_count > SIZE_MAX - cur_len) {
         return NULL;
     }
     size_t min_cap = cur_len + add_count;
-    size_t new_cap = cur_cap ? cur_cap * 2 : 8;
+    size_t new_cap = (cur_cap && cur_cap <= SIZE_MAX / 2) ? cur_cap * 2 : 8;
     if (new_cap < min_cap) {
         new_cap = min_cap;
+    }
+    if (new_cap > (SIZE_MAX - sizeof(MeghVecHeader)) / elem_size) {
+        return NULL;
     }
     MeghVecHeader *hdr = (MeghVecHeader *)megh_arena_alloc_aligned(
         a, sizeof(MeghVecHeader) + new_cap * elem_size, 16);
@@ -393,6 +420,7 @@ void *megh__vec_grow(void *vec, MeghArena *arena, size_t elem_size,
     hdr->arena = a;
     hdr->len = cur_len;
     hdr->cap = new_cap;
+    hdr->_pad = 0;
     void *new_data = (void *)(hdr + 1);
     if (vec && cur_len > 0) {
         memcpy(new_data, vec, cur_len * elem_size);
@@ -423,10 +451,11 @@ struct MeghMap {
     size_t capacity;
     size_t count;
     size_t tombstones;
+    uint64_t seed;
 };
 
-static uint64_t megh__fnv1a(MeghStr8 key) {
-    uint64_t h = 14695981039346656037ULL;
+static uint64_t megh__fnv1a(uint64_t seed, MeghStr8 key) {
+    uint64_t h = 14695981039346656037ULL ^ seed;
     for (size_t i = 0; i < key.len; i++) {
         h ^= (uint64_t)key.data[i];
         h *= 1099511628211ULL;
@@ -435,6 +464,10 @@ static uint64_t megh__fnv1a(MeghStr8 key) {
 }
 
 static size_t megh__next_pow2(size_t n) {
+    size_t max_pow2 = (SIZE_MAX >> 1) + 1;
+    if (n > max_pow2) {
+        return 0;
+    }
     size_t p = 16;
     while (p < n) {
         p <<= 1;
@@ -447,12 +480,16 @@ MeghMap *megh_map_create(MeghArena *arena, size_t initial_buckets) {
         return NULL;
     }
     size_t cap = megh__next_pow2(initial_buckets ? initial_buckets : 32);
+    if (cap == 0) {
+        return NULL;
+    }
     MeghMap *map = megh_push_struct(arena, MeghMap);
     if (!map) {
         return NULL;
     }
     map->arena = arena;
     map->capacity = cap;
+    map->seed = ((uint64_t)(uintptr_t)map) ^ (((uint64_t)(uintptr_t)arena) << 17);
     map->slots = megh_push_array(arena, MeghMapSlot, cap);
     return map->slots ? map : NULL;
 }
@@ -491,7 +528,7 @@ bool megh_map_set(MeghMap *map, MeghStr8 key, void *value) {
             return false;
         }
     }
-    uint64_t hash = megh__fnv1a(key);
+    uint64_t hash = megh__fnv1a(map->seed, key);
     size_t mask = map->capacity - 1;
     size_t idx = (size_t)(hash & mask);
     size_t first_tomb = (size_t)-1;
@@ -499,12 +536,16 @@ bool megh_map_set(MeghMap *map, MeghStr8 key, void *value) {
     for (;;) {
         MeghMapSlot *slot = &map->slots[idx];
         if (slot->state == MEGH_SLOT_EMPTY) {
+            MeghStr8 dup = megh_str8_dup(map->arena, key);
+            if (key.len > 0 && !dup.data) {
+                return false;
+            }
             size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
             if (map->slots[dst].state == MEGH_SLOT_TOMBSTONE) {
                 map->tombstones--;
             }
             map->slots[dst].hash = hash;
-            map->slots[dst].key = megh_str8_dup(map->arena, key);
+            map->slots[dst].key = dup;
             map->slots[dst].value = value;
             map->slots[dst].state = MEGH_SLOT_FILLED;
             map->count++;
@@ -528,7 +569,7 @@ void *megh_map_get(const MeghMap *map, MeghStr8 key, bool *out_found) {
     if (!map || map->count == 0) {
         return NULL;
     }
-    uint64_t hash = megh__fnv1a(key);
+    uint64_t hash = megh__fnv1a(map->seed, key);
     size_t mask = map->capacity - 1;
     size_t idx = (size_t)(hash & mask);
 
@@ -553,7 +594,7 @@ bool megh_map_remove(MeghMap *map, MeghStr8 key) {
     if (!map || map->count == 0) {
         return false;
     }
-    uint64_t hash = megh__fnv1a(key);
+    uint64_t hash = megh__fnv1a(map->seed, key);
     size_t mask = map->capacity - 1;
     size_t idx = (size_t)(hash & mask);
 

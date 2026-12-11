@@ -12,6 +12,7 @@
 
 #include "megh.h"
 
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,8 +90,11 @@ bool megh_file_write_all(const char *path, MeghStr8 data) {
     }
     size_t written =
         (data.len > 0 && data.data) ? fwrite(data.data, 1, data.len, f) : 0;
-    fclose(f);
-    return written == data.len;
+    bool ok = (written == data.len) && (fflush(f) == 0);
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    return ok;
 }
 
 uint64_t megh_time_ns(void) {
@@ -101,7 +105,9 @@ uint64_t megh_time_ns(void) {
     }
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    return (uint64_t)((now.QuadPart * 1000000000ULL) / (uint64_t)freq.QuadPart);
+    uint64_t q = (uint64_t)now.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    return (q / f) * 1000000000ULL + ((q % f) * 1000000000ULL) / f;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -176,9 +182,19 @@ size_t megh_ring_len(const MeghRing *ring) {
     if (!ring) {
         return 0;
     }
-    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    for (int i = 0; i < 8; i++) {
+        size_t head1 = atomic_load_explicit(&ring->head, memory_order_acquire);
+        size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+        size_t head2 = atomic_load_explicit(&ring->head, memory_order_acquire);
+        if (head1 == head2) {
+            size_t len = tail - head1;
+            return len <= ring->capacity ? len : ring->capacity;
+        }
+    }
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
-    return tail - head;
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    size_t len = tail - head;
+    return len <= ring->capacity ? len : 0;
 }
 
 /* 
@@ -588,6 +604,22 @@ MeghThreadPool *megh_pool_exec_create(size_t num_workers, size_t queue_cap) {
 #endif
     for (size_t i = 0; i < num_workers; i++) {
         pool->workers[i] = megh_thread_spawn(megh__pool_worker, pool);
+        if (!pool->workers[i]) {
+            megh_chan_close(pool->queue);
+            for (size_t j = 0; j < i; j++) {
+                megh_thread_join(pool->workers[j]);
+            }
+            megh_chan_destroy(pool->queue);
+#ifdef _WIN32
+            (void)0;
+#else
+            pthread_mutex_destroy(&pool->lock);
+            pthread_cond_destroy(&pool->idle_cv);
+#endif
+            free(pool->workers);
+            free(pool);
+            return NULL;
+        }
     }
     return pool;
 }
@@ -790,8 +822,14 @@ bool megh_proc_run(const char *const *argv, MeghArena *arena,
     size_t cap = 4096, total = 0;
     char *buf = (char *)malloc(cap);
     if (buf) {
-        ssize_t n;
-        while ((n = read(pfd[0], buf + total, cap - total - 1)) > 0) {
+        for (;;) {
+            ssize_t n = read(pfd[0], buf + total, cap - total - 1);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                break;
+            }
             total += (size_t)n;
             if (cap - total < 1024) {
                 char *nb = (char *)realloc(buf, cap * 2);
@@ -805,7 +843,11 @@ bool megh_proc_run(const char *const *argv, MeghArena *arena,
     }
     close(pfd[0]);
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
+    pid_t wrc;
+    do {
+        wrc = waitpid(pid, &status, 0);
+    } while (wrc < 0 && errno == EINTR);
+    if (wrc < 0) {
         free(buf);
         return false;
     }

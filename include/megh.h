@@ -66,7 +66,9 @@ void *megh_arena_alloc_zero(MeghArena *arena, size_t size);
 #define megh_push_struct(arena, T)                                              \
     ((T *)megh_arena_alloc_zero((arena), sizeof(T)))
 #define megh_push_array(arena, T, count)                                        \
-    ((T *)megh_arena_alloc_zero((arena), sizeof(T) * (size_t)(count)))
+    (((size_t)(count) == 0 || (size_t)(count) > SIZE_MAX / sizeof(T))           \
+         ? (T *)NULL                                                            \
+         : (T *)megh_arena_alloc_zero((arena), sizeof(T) * (size_t)(count)))
 
 MeghTemp megh_temp_begin(MeghArena *arena);
 void megh_temp_end(MeghTemp temp);
@@ -124,6 +126,7 @@ typedef struct MeghVecHeader {
     MeghArena *arena;
     size_t len;
     size_t cap;
+    size_t _pad;
 } MeghVecHeader;
 
 #define MeghVec(T) T *
@@ -142,12 +145,26 @@ void *megh__vec_grow(void *vec, MeghArena *arena, size_t elem_size,
 #define megh_vec_push(arena, v, val)                                            \
     do {                                                                       \
         if (!(v) || megh_vec_len(v) >= megh_vec_cap(v)) {                        \
-            (v) = megh__vec_cast(v, megh__vec_grow((v), (arena), sizeof(*(v)), 1)); \
+            void *_megh_g = megh__vec_grow((v), (arena), sizeof(*(v)), 1);     \
+            if (!_megh_g) {                                                    \
+                break;                                                         \
+            }                                                                  \
+            (v) = megh__vec_cast(v, _megh_g);                                  \
         }                                                                      \
         (v)[megh_vec_hdr(v)->len++] = (val);                                    \
     } while (0)
+#if defined(__GNUC__) || defined(__clang__)
+#define megh_vec_pop(v)                                                         \
+    __extension__({                                                            \
+        __typeof__(v) _megh_v = (v);                                           \
+        (_megh_v && megh_vec_hdr(_megh_v)->len > 0)                            \
+            ? _megh_v[--megh_vec_hdr(_megh_v)->len]                            \
+            : (__typeof__(*_megh_v)){0};                                       \
+    })
+#else
 #define megh_vec_pop(v)                                                         \
     ((v) && megh_vec_hdr(v)->len > 0 ? (v)[--megh_vec_hdr(v)->len] : (v)[0])
+#endif
 #define megh_vec_clear(v)                                                       \
     do {                                                                       \
         if (v)                                                                 \

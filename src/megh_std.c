@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,47 @@ static void json_skip_ws(MeghJsonParser *p) {
             break;
         }
     }
+}
+
+static bool json_parse_hex4(const uint8_t *p, uint32_t *out_cp) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t c = p[i];
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9') {
+            d = (uint32_t)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = (uint32_t)(10 + c - 'a');
+        } else if (c >= 'A' && c <= 'F') {
+            d = (uint32_t)(10 + c - 'A');
+        } else {
+            return false;
+        }
+        v = (v << 4) | d;
+    }
+    *out_cp = v;
+    return true;
+}
+
+static size_t json_encode_utf8(uint32_t cp, uint8_t *dst) {
+    if (cp <= 0x7F) {
+        dst[0] = (uint8_t)cp;
+        return 1;
+    } else if (cp <= 0x7FF) {
+        dst[0] = (uint8_t)(0xC0 | (cp >> 6));
+        dst[1] = (uint8_t)(0x80 | (cp & 0x3F));
+        return 2;
+    } else if (cp <= 0xFFFF) {
+        dst[0] = (uint8_t)(0xE0 | (cp >> 12));
+        dst[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        dst[2] = (uint8_t)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    dst[0] = (uint8_t)(0xF0 | (cp >> 18));
+    dst[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+    dst[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+    dst[3] = (uint8_t)(0x80 | (cp & 0x3F));
+    return 4;
 }
 
 static bool json_parse_string(MeghJsonParser *p, MeghStr8 *out) {
@@ -70,7 +112,36 @@ static bool json_parse_string(MeghJsonParser *p, MeghStr8 *out) {
             case 'n':  buf[w++] = '\n'; break;
             case 'r':  buf[w++] = '\r'; break;
             case 't':  buf[w++] = '\t'; break;
-            default:   buf[w++] = p->src[i]; break;
+            case 'u': {
+                if (i + 4 >= raw_end) {
+                    return false;
+                }
+                uint32_t cp = 0;
+                if (!json_parse_hex4(&p->src[i + 1], &cp)) {
+                    return false;
+                }
+                i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (i + 6 < raw_end && p->src[i + 1] == '\\' &&
+                        p->src[i + 2] == 'u') {
+                        uint32_t lo = 0;
+                        if (!json_parse_hex4(&p->src[i + 3], &lo) ||
+                            lo < 0xDC00 || lo > 0xDFFF) {
+                            return false;
+                        }
+                        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        i += 6;
+                    } else {
+                        return false;
+                    }
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    return false;
+                }
+                w += json_encode_utf8(cp, &buf[w]);
+                break;
+            }
+            default:
+                return false;
             }
         } else {
             buf[w++] = c;
@@ -397,6 +468,9 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
     }
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
+        if (strcmp(arg, "--") == 0) {
+            break;
+        }
         if (strncmp(arg, "--", 2) == 0) {
             const char *name = arg + 2;
             const char *eq = strchr(name, '=');
@@ -430,32 +504,35 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
                 return false;
             }
         } else if (arg[0] == '-' && arg[1] != '\0') {
-            char ch = arg[1];
-            bool matched = false;
-            for (size_t j = 0; j < opt_count; j++) {
-                if (opts[j].short_name == ch) {
-                    opts[j].present = true;
-                    if (opts[j].takes_value) {
-                        if (arg[2] != '\0') {
-                            opts[j].value = arg + 2;
-                        } else if (i + 1 < argc) {
-                            opts[j].value = argv[++i];
-                        } else {
-                            if (out_err) {
-                                *out_err = "missing option value";
+            for (size_t k = 1; arg[k] != '\0'; k++) {
+                char ch = arg[k];
+                bool matched = false;
+                for (size_t j = 0; j < opt_count; j++) {
+                    if (opts[j].short_name == ch) {
+                        opts[j].present = true;
+                        if (opts[j].takes_value) {
+                            if (arg[k + 1] != '\0') {
+                                opts[j].value = arg + k + 1;
+                                k = strlen(arg) - 1; /* consumed rest of arg */
+                            } else if (i + 1 < argc) {
+                                opts[j].value = argv[++i];
+                            } else {
+                                if (out_err) {
+                                    *out_err = "missing option value";
+                                }
+                                return false;
                             }
-                            return false;
                         }
+                        matched = true;
+                        break;
                     }
-                    matched = true;
-                    break;
                 }
-            }
-            if (!matched) {
-                if (out_err) {
-                    *out_err = arg;
+                if (!matched) {
+                    if (out_err) {
+                        *out_err = arg;
+                    }
+                    return false;
                 }
-                return false;
             }
         }
     }
@@ -540,9 +617,20 @@ static bool http_decode_chunked(MeghArena *arena, MeghStr8 raw_body,
         }
         pos += (size_t)crlf + 2;
         if (chunk_sz == 0) {
-            if (pos + 2 > raw_body.len ||
-                raw_body.data[pos] != '\r' || raw_body.data[pos + 1] != '\n') {
-                return false;
+            /* Consume optional trailer lines until an empty CRLF line. */
+            for (;;) {
+                if (pos + 2 > raw_body.len) {
+                    return false;
+                }
+                if (raw_body.data[pos] == '\r' && raw_body.data[pos + 1] == '\n') {
+                    break;
+                }
+                MeghStr8 trem = megh_str8_slice(raw_body, pos, raw_body.len);
+                ptrdiff_t tcrlf = megh_str8_find(trem, MEGH_STR("\r\n"));
+                if (tcrlf <= 0) {
+                    return false;
+                }
+                pos += (size_t)tcrlf + 2;
             }
             size_t len = megh_vec_len(out);
             megh_vec_push(arena, out, 0);
@@ -614,6 +702,7 @@ bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
         return false;
     }
 
+    bool has_cl_header = false;
     if (line_end >= 0) {
         size_t pos = (size_t)line_end + 2;
         while (pos < head.len) {
@@ -625,13 +714,26 @@ bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
             if (colon <= 0) {
                 return false;
             }
-            MeghStr8 k = megh_str8_trim(megh_str8_slice(line, 0, (size_t)colon));
+            MeghStr8 k_raw = megh_str8_slice(line, 0, (size_t)colon);
+            for (size_t i = 0; i < k_raw.len; i++) {
+                uint8_t c = k_raw.data[i];
+                if (c <= 0x20 || c == 0x7f) {
+                    return false;
+                }
+            }
+            MeghStr8 k = k_raw;
             MeghStr8 v = megh_str8_trim(
                 megh_str8_slice(line, (size_t)colon + 1, line.len));
-            if (k.len == 0 || http_has_ctl(k) || http_has_ctl(v)) {
+            if (k.len == 0 || http_has_ctl(v)) {
                 return false;
             }
             MeghStr8 k_low = http_lower_ascii(arena, k);
+            if (megh_str8_eq(k_low, MEGH_STR("content-length"))) {
+                if (has_cl_header) {
+                    return false;
+                }
+                has_cl_header = true;
+            }
             const char *v_cstr = megh_str8_to_cstr(arena, v);
             megh_map_set(out_req->headers, k_low, (void *)v_cstr);
             if (next < 0) {
@@ -647,6 +749,10 @@ bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
     bool found_cl = false;
     const char *cl = (const char *)megh_map_get(
         out_req->headers, MEGH_STR("content-length"), &found_cl);
+
+    if (found_te && found_cl) {
+        return false;
+    }
 
     if (found_te && te) {
         MeghStr8 te_low = http_lower_ascii(arena, megh_str8_from_cstr(te));
@@ -708,20 +814,37 @@ bool megh_http_dispatch(const MeghHttpRouter *router, const MeghHttpReq *req,
     if (!router || !req || !arena || !out_response) {
         return false;
     }
+    MeghStr8 route_path = req->path;
+    ptrdiff_t qmark = megh_str8_find(route_path, MEGH_STR("?"));
+    if (qmark >= 0) {
+        route_path = megh_str8_slice(route_path, 0, (size_t)qmark);
+    }
     size_t n = megh_vec_len(router->routes);
     for (size_t i = 0; i < n; i++) {
         if (megh_str8_eq(router->routes[i].method, req->method) &&
-            megh_str8_eq(router->routes[i].path, req->path)) {
+            megh_str8_eq(router->routes[i].path, route_path)) {
             MeghStr8 status = MEGH_STR("200 OK");
             MeghStr8 body = MEGH_STR("");
             router->routes[i].handler(req, arena, &status, &body,
                                       router->routes[i].user_data);
             const char *st_c = megh_str8_to_cstr(arena, status);
-            const char *bd_c = megh_str8_to_cstr(arena, body);
-            *out_response = megh_str8_fmt(
+            MeghStr8 hdr = megh_str8_fmt(
                 arena,
-                "HTTP/1.1 %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                st_c ? st_c : "200 OK", body.len, bd_c ? bd_c : "");
+                "HTTP/1.1 %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                st_c ? st_c : "200 OK", body.len);
+            size_t total = hdr.len + body.len;
+            uint8_t *buf = (uint8_t *)megh_arena_alloc(arena, total + 1);
+            if (!buf) {
+                return false;
+            }
+            if (hdr.len > 0) {
+                memcpy(buf, hdr.data, hdr.len);
+            }
+            if (body.len > 0 && body.data) {
+                memcpy(buf + hdr.len, body.data, body.len);
+            }
+            buf[total] = '\0';
+            *out_response = (MeghStr8){buf, total};
             return true;
         }
     }
@@ -734,15 +857,16 @@ bool megh_http_dispatch(const MeghHttpRouter *router, const MeghHttpReq *req,
  * Structured Logger
  */
 
-static MeghLogLevel g_megh_log_level = MEGH_LOG_INFO;
+static atomic_int g_megh_log_level = MEGH_LOG_INFO;
 
 void megh_log_set_level(MeghLogLevel level) {
-    g_megh_log_level = level;
+    atomic_store_explicit(&g_megh_log_level, (int)level, memory_order_relaxed);
 }
 
 void megh_log(MeghLogLevel level, const char *file, int line, const char *fmt,
               ...) {
-    if (level < g_megh_log_level || !fmt) {
+    if ((int)level < atomic_load_explicit(&g_megh_log_level, memory_order_relaxed) ||
+        !fmt) {
         return;
     }
     const char *tag = "INFO";
@@ -752,10 +876,28 @@ void megh_log(MeghLogLevel level, const char *file, int line, const char *fmt,
     case MEGH_LOG_WARN:  tag = "WARN";  break;
     case MEGH_LOG_ERROR: tag = "ERROR"; break;
     }
-    fprintf(stderr, "[%s] %s:%d: ", tag, file ? file : "?", line);
+    char line_buf[1024];
+    int n1 = snprintf(line_buf, sizeof(line_buf), "[%s] %s:%d: ", tag,
+                      file ? file : "?", line);
+    if (n1 < 0) {
+        return;
+    }
+    size_t pos = (size_t)n1 < sizeof(line_buf) ? (size_t)n1 : sizeof(line_buf) - 1;
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    int n2 = vsnprintf(line_buf + pos, sizeof(line_buf) - pos, fmt, ap);
     va_end(ap);
-    fputc('\n', stderr);
+    if (n2 > 0) {
+        pos += (size_t)n2;
+        if (pos >= sizeof(line_buf)) {
+            pos = sizeof(line_buf) - 1;
+        }
+    }
+    if (pos + 1 < sizeof(line_buf)) {
+        line_buf[pos++] = '\n';
+    } else {
+        line_buf[sizeof(line_buf) - 1] = '\n';
+        pos = sizeof(line_buf);
+    }
+    fwrite(line_buf, 1, pos, stderr);
 }

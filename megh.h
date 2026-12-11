@@ -78,7 +78,9 @@ void *megh_arena_alloc_zero(MeghArena *arena, size_t size);
 #define megh_push_struct(arena, T)                                              \
     ((T *)megh_arena_alloc_zero((arena), sizeof(T)))
 #define megh_push_array(arena, T, count)                                        \
-    ((T *)megh_arena_alloc_zero((arena), sizeof(T) * (size_t)(count)))
+    (((size_t)(count) == 0 || (size_t)(count) > SIZE_MAX / sizeof(T))           \
+         ? (T *)NULL                                                            \
+         : (T *)megh_arena_alloc_zero((arena), sizeof(T) * (size_t)(count)))
 
 MeghTemp megh_temp_begin(MeghArena *arena);
 void megh_temp_end(MeghTemp temp);
@@ -136,6 +138,7 @@ typedef struct MeghVecHeader {
     MeghArena *arena;
     size_t len;
     size_t cap;
+    size_t _pad;
 } MeghVecHeader;
 
 #define MeghVec(T) T *
@@ -154,12 +157,26 @@ void *megh__vec_grow(void *vec, MeghArena *arena, size_t elem_size,
 #define megh_vec_push(arena, v, val)                                            \
     do {                                                                       \
         if (!(v) || megh_vec_len(v) >= megh_vec_cap(v)) {                        \
-            (v) = megh__vec_cast(v, megh__vec_grow((v), (arena), sizeof(*(v)), 1)); \
+            void *_megh_g = megh__vec_grow((v), (arena), sizeof(*(v)), 1);     \
+            if (!_megh_g) {                                                    \
+                break;                                                         \
+            }                                                                  \
+            (v) = megh__vec_cast(v, _megh_g);                                  \
         }                                                                      \
         (v)[megh_vec_hdr(v)->len++] = (val);                                    \
     } while (0)
+#if defined(__GNUC__) || defined(__clang__)
+#define megh_vec_pop(v)                                                         \
+    __extension__({                                                            \
+        __typeof__(v) _megh_v = (v);                                           \
+        (_megh_v && megh_vec_hdr(_megh_v)->len > 0)                            \
+            ? _megh_v[--megh_vec_hdr(_megh_v)->len]                            \
+            : (__typeof__(*_megh_v)){0};                                       \
+    })
+#else
 #define megh_vec_pop(v)                                                         \
     ((v) && megh_vec_hdr(v)->len > 0 ? (v)[--megh_vec_hdr(v)->len] : (v)[0])
+#endif
 #define megh_vec_clear(v)                                                       \
     do {                                                                       \
         if (v)                                                                 \
@@ -468,6 +485,9 @@ struct MeghArenaChunk {
 
 static MeghArenaChunk *megh__chunk_create(size_t capacity) {
     size_t cap = capacity < 4096 ? 4096 : capacity;
+    if (cap > SIZE_MAX - sizeof(MeghArenaChunk)) {
+        return NULL;
+    }
     MeghArenaChunk *chunk = (MeghArenaChunk *)malloc(sizeof(MeghArenaChunk) + cap);
     if (!chunk) {
         return NULL;
@@ -491,8 +511,8 @@ MeghArena *megh_arena_create(size_t initial_capacity) {
     }
     arena->head = first;
     arena->current = first;
-    arena->default_chunk_size = cap;
-    arena->total_allocated = cap;
+    arena->default_chunk_size = first->capacity;
+    arena->total_allocated = first->capacity;
     arena->total_used = 0;
     return arena;
 }
@@ -521,28 +541,48 @@ void megh_arena_reset(MeghArena *arena) {
     arena->total_used = 0;
 }
 
+static bool megh__chunk_fit(MeghArenaChunk *c, size_t size, size_t a,
+                            size_t *out_aligned_pos) {
+    uintptr_t base = (uintptr_t)c->data;
+    if (c->used > c->capacity) {
+        return false;
+    }
+    uintptr_t cur = base + c->used;
+    if (cur > UINTPTR_MAX - (a - 1)) {
+        return false;
+    }
+    uintptr_t aligned = MEGH_ALIGN_UP(cur, a);
+    size_t aligned_pos = (size_t)(aligned - base);
+    if (aligned_pos > c->capacity || size > c->capacity - aligned_pos) {
+        return false;
+    }
+    *out_aligned_pos = aligned_pos;
+    return true;
+}
+
 void *megh_arena_alloc_aligned(MeghArena *arena, size_t size, size_t align) {
     if (!arena || size == 0) {
         return NULL;
     }
     size_t a = align < sizeof(void *) ? sizeof(void *) : align;
+    if ((a & (a - 1)) != 0 || size > SIZE_MAX - a) {
+        return NULL;
+    }
     MeghArenaChunk *c = arena->current;
-    uintptr_t base = (uintptr_t)c->data;
-    size_t aligned_pos = (size_t)(MEGH_ALIGN_UP(base + c->used, a) - base);
+    size_t aligned_pos = 0;
 
-    if (aligned_pos + size > c->capacity) {
+    if (!megh__chunk_fit(c, size, a, &aligned_pos)) {
         /* Try walking existing next chunks (e.g., after reset) */
         while (c->next) {
             c = c->next;
-            base = (uintptr_t)c->data;
-            aligned_pos = (size_t)(MEGH_ALIGN_UP(base + c->used, a) - base);
-            if (aligned_pos + size <= c->capacity) {
+            if (megh__chunk_fit(c, size, a, &aligned_pos)) {
                 arena->current = c;
                 break;
             }
         }
-        if (aligned_pos + size > c->capacity) {
-            size_t next_cap = MEGH_MAX(arena->default_chunk_size, size + a);
+        if (!megh__chunk_fit(c, size, a, &aligned_pos)) {
+            size_t needed = size + a;
+            size_t next_cap = MEGH_MAX(arena->default_chunk_size, needed);
             MeghArenaChunk *fresh = megh__chunk_create(next_cap);
             if (!fresh) {
                 return NULL;
@@ -551,8 +591,9 @@ void *megh_arena_alloc_aligned(MeghArena *arena, size_t size, size_t align) {
             c = fresh;
             arena->current = fresh;
             arena->total_allocated += fresh->capacity;
-            base = (uintptr_t)c->data;
-            aligned_pos = (size_t)(MEGH_ALIGN_UP(base, a) - base);
+            if (!megh__chunk_fit(c, size, a, &aligned_pos)) {
+                return NULL;
+            }
         }
     }
 
@@ -828,13 +869,16 @@ void *megh__vec_grow(void *vec, MeghArena *arena, size_t elem_size,
     size_t cur_len = vec ? megh_vec_hdr(vec)->len : 0;
     size_t cur_cap = vec ? megh_vec_hdr(vec)->cap : 0;
     MeghArena *a = vec ? megh_vec_hdr(vec)->arena : arena;
-    if (!a) {
+    if (!a || elem_size == 0 || add_count > SIZE_MAX - cur_len) {
         return NULL;
     }
     size_t min_cap = cur_len + add_count;
-    size_t new_cap = cur_cap ? cur_cap * 2 : 8;
+    size_t new_cap = (cur_cap && cur_cap <= SIZE_MAX / 2) ? cur_cap * 2 : 8;
     if (new_cap < min_cap) {
         new_cap = min_cap;
+    }
+    if (new_cap > (SIZE_MAX - sizeof(MeghVecHeader)) / elem_size) {
+        return NULL;
     }
     MeghVecHeader *hdr = (MeghVecHeader *)megh_arena_alloc_aligned(
         a, sizeof(MeghVecHeader) + new_cap * elem_size, 16);
@@ -844,6 +888,7 @@ void *megh__vec_grow(void *vec, MeghArena *arena, size_t elem_size,
     hdr->arena = a;
     hdr->len = cur_len;
     hdr->cap = new_cap;
+    hdr->_pad = 0;
     void *new_data = (void *)(hdr + 1);
     if (vec && cur_len > 0) {
         memcpy(new_data, vec, cur_len * elem_size);
@@ -874,10 +919,11 @@ struct MeghMap {
     size_t capacity;
     size_t count;
     size_t tombstones;
+    uint64_t seed;
 };
 
-static uint64_t megh__fnv1a(MeghStr8 key) {
-    uint64_t h = 14695981039346656037ULL;
+static uint64_t megh__fnv1a(uint64_t seed, MeghStr8 key) {
+    uint64_t h = 14695981039346656037ULL ^ seed;
     for (size_t i = 0; i < key.len; i++) {
         h ^= (uint64_t)key.data[i];
         h *= 1099511628211ULL;
@@ -886,6 +932,10 @@ static uint64_t megh__fnv1a(MeghStr8 key) {
 }
 
 static size_t megh__next_pow2(size_t n) {
+    size_t max_pow2 = (SIZE_MAX >> 1) + 1;
+    if (n > max_pow2) {
+        return 0;
+    }
     size_t p = 16;
     while (p < n) {
         p <<= 1;
@@ -898,12 +948,16 @@ MeghMap *megh_map_create(MeghArena *arena, size_t initial_buckets) {
         return NULL;
     }
     size_t cap = megh__next_pow2(initial_buckets ? initial_buckets : 32);
+    if (cap == 0) {
+        return NULL;
+    }
     MeghMap *map = megh_push_struct(arena, MeghMap);
     if (!map) {
         return NULL;
     }
     map->arena = arena;
     map->capacity = cap;
+    map->seed = ((uint64_t)(uintptr_t)map) ^ (((uint64_t)(uintptr_t)arena) << 17);
     map->slots = megh_push_array(arena, MeghMapSlot, cap);
     return map->slots ? map : NULL;
 }
@@ -942,7 +996,7 @@ bool megh_map_set(MeghMap *map, MeghStr8 key, void *value) {
             return false;
         }
     }
-    uint64_t hash = megh__fnv1a(key);
+    uint64_t hash = megh__fnv1a(map->seed, key);
     size_t mask = map->capacity - 1;
     size_t idx = (size_t)(hash & mask);
     size_t first_tomb = (size_t)-1;
@@ -950,12 +1004,16 @@ bool megh_map_set(MeghMap *map, MeghStr8 key, void *value) {
     for (;;) {
         MeghMapSlot *slot = &map->slots[idx];
         if (slot->state == MEGH_SLOT_EMPTY) {
+            MeghStr8 dup = megh_str8_dup(map->arena, key);
+            if (key.len > 0 && !dup.data) {
+                return false;
+            }
             size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
             if (map->slots[dst].state == MEGH_SLOT_TOMBSTONE) {
                 map->tombstones--;
             }
             map->slots[dst].hash = hash;
-            map->slots[dst].key = megh_str8_dup(map->arena, key);
+            map->slots[dst].key = dup;
             map->slots[dst].value = value;
             map->slots[dst].state = MEGH_SLOT_FILLED;
             map->count++;
@@ -979,7 +1037,7 @@ void *megh_map_get(const MeghMap *map, MeghStr8 key, bool *out_found) {
     if (!map || map->count == 0) {
         return NULL;
     }
-    uint64_t hash = megh__fnv1a(key);
+    uint64_t hash = megh__fnv1a(map->seed, key);
     size_t mask = map->capacity - 1;
     size_t idx = (size_t)(hash & mask);
 
@@ -1004,7 +1062,7 @@ bool megh_map_remove(MeghMap *map, MeghStr8 key) {
     if (!map || map->count == 0) {
         return false;
     }
-    uint64_t hash = megh__fnv1a(key);
+    uint64_t hash = megh__fnv1a(map->seed, key);
     size_t mask = map->capacity - 1;
     size_t idx = (size_t)(hash & mask);
 
@@ -1044,6 +1102,7 @@ size_t megh_map_len(const MeghMap *map) {
 #endif
 
 
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1121,8 +1180,11 @@ bool megh_file_write_all(const char *path, MeghStr8 data) {
     }
     size_t written =
         (data.len > 0 && data.data) ? fwrite(data.data, 1, data.len, f) : 0;
-    fclose(f);
-    return written == data.len;
+    bool ok = (written == data.len) && (fflush(f) == 0);
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    return ok;
 }
 
 uint64_t megh_time_ns(void) {
@@ -1133,7 +1195,9 @@ uint64_t megh_time_ns(void) {
     }
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    return (uint64_t)((now.QuadPart * 1000000000ULL) / (uint64_t)freq.QuadPart);
+    uint64_t q = (uint64_t)now.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    return (q / f) * 1000000000ULL + ((q % f) * 1000000000ULL) / f;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1208,9 +1272,19 @@ size_t megh_ring_len(const MeghRing *ring) {
     if (!ring) {
         return 0;
     }
-    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    for (int i = 0; i < 8; i++) {
+        size_t head1 = atomic_load_explicit(&ring->head, memory_order_acquire);
+        size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+        size_t head2 = atomic_load_explicit(&ring->head, memory_order_acquire);
+        if (head1 == head2) {
+            size_t len = tail - head1;
+            return len <= ring->capacity ? len : ring->capacity;
+        }
+    }
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
-    return tail - head;
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    size_t len = tail - head;
+    return len <= ring->capacity ? len : 0;
 }
 
 /* 
@@ -1620,6 +1694,22 @@ MeghThreadPool *megh_pool_exec_create(size_t num_workers, size_t queue_cap) {
 #endif
     for (size_t i = 0; i < num_workers; i++) {
         pool->workers[i] = megh_thread_spawn(megh__pool_worker, pool);
+        if (!pool->workers[i]) {
+            megh_chan_close(pool->queue);
+            for (size_t j = 0; j < i; j++) {
+                megh_thread_join(pool->workers[j]);
+            }
+            megh_chan_destroy(pool->queue);
+#ifdef _WIN32
+            (void)0;
+#else
+            pthread_mutex_destroy(&pool->lock);
+            pthread_cond_destroy(&pool->idle_cv);
+#endif
+            free(pool->workers);
+            free(pool);
+            return NULL;
+        }
     }
     return pool;
 }
@@ -1822,8 +1912,14 @@ bool megh_proc_run(const char *const *argv, MeghArena *arena,
     size_t cap = 4096, total = 0;
     char *buf = (char *)malloc(cap);
     if (buf) {
-        ssize_t n;
-        while ((n = read(pfd[0], buf + total, cap - total - 1)) > 0) {
+        for (;;) {
+            ssize_t n = read(pfd[0], buf + total, cap - total - 1);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                break;
+            }
             total += (size_t)n;
             if (cap - total < 1024) {
                 char *nb = (char *)realloc(buf, cap * 2);
@@ -1837,7 +1933,11 @@ bool megh_proc_run(const char *const *argv, MeghArena *arena,
     }
     close(pfd[0]);
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
+    pid_t wrc;
+    do {
+        wrc = waitpid(pid, &status, 0);
+    } while (wrc < 0 && errno == EINTR);
+    if (wrc < 0) {
         free(buf);
         return false;
     }
@@ -1982,10 +2082,20 @@ static megh_os_sock_t megh__to_os_sock(MeghSock s) {
     return s.valid ? (megh_os_sock_t)s.fd : MEGH_OS_INVALID_SOCK;
 }
 
+static void megh__disable_sigpipe(megh_os_sock_t fd) {
+#if defined(SO_NOSIGPIPE)
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&on, sizeof(on));
+#else
+    (void)fd;
+#endif
+}
+
 static MeghSock megh__from_os_sock(megh_os_sock_t s) {
     if (s == MEGH_OS_INVALID_SOCK) {
         return MEGH_SOCK_INVALID;
     }
+    megh__disable_sigpipe(s);
     return (MeghSock){(uintptr_t)s, true};
 }
 
@@ -2028,7 +2138,11 @@ MeghSock megh_tcp_listen(const char *host, uint16_t port, int backlog) {
         return MEGH_SOCK_INVALID;
     }
     int opt = 1;
+#ifdef _WIN32
+    setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&opt, sizeof(opt));
+#else
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+#endif
     if (bind(fd, res->ai_addr, (int)res->ai_addrlen) != 0 ||
         listen(fd, backlog > 0 ? backlog : 16) != 0) {
         megh_os_close(fd);
@@ -2110,6 +2224,8 @@ ptrdiff_t megh_sock_write(MeghSock sock, const void *buf, size_t len) {
     }
 #ifdef _WIN32
     return (ptrdiff_t)send(fd, (const char *)buf, (int)len, 0);
+#elif defined(MSG_NOSIGNAL)
+    return (ptrdiff_t)send(fd, buf, len, MSG_NOSIGNAL);
 #else
     return (ptrdiff_t)send(fd, buf, len, 0);
 #endif
@@ -2242,7 +2358,14 @@ typedef struct MeghLoopSlot {
     void *user_data;
     int events;
     bool active;
+    ptrdiff_t next_free;
 } MeghLoopSlot;
+
+typedef struct MeghFdEntry {
+    uintptr_t fd;
+    size_t slot_idx;
+    uint8_t state; /* 0 = empty, 1 = filled, 2 = tombstone */
+} MeghFdEntry;
 
 struct MeghEventLoop {
 #if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
@@ -2250,35 +2373,140 @@ struct MeghEventLoop {
 #endif
     MeghLoopSlot *slots;
     size_t cap;
+    ptrdiff_t free_head;
+    MeghFdEntry *fd_tab;
+    size_t fd_cap;
+    size_t fd_count;
+    size_t fd_tombs;
     int max_events;
 };
 
+static size_t megh__fd_hash(uintptr_t fd) {
+    uint64_t x = (uint64_t)fd;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return (size_t)(x ^ (x >> 31));
+}
+
+static bool megh__loop_rehash(MeghEventLoop *loop, size_t new_cap) {
+    MeghFdEntry *nt = (MeghFdEntry *)calloc(new_cap, sizeof(MeghFdEntry));
+    if (!nt) {
+        return false;
+    }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < loop->fd_cap; i++) {
+        if (loop->fd_tab[i].state != 1) {
+            continue;
+        }
+        size_t pos = megh__fd_hash(loop->fd_tab[i].fd) & mask;
+        while (nt[pos].state == 1) {
+            pos = (pos + 1) & mask;
+        }
+        nt[pos] = loop->fd_tab[i];
+    }
+    free(loop->fd_tab);
+    loop->fd_tab = nt;
+    loop->fd_cap = new_cap;
+    loop->fd_tombs = 0;
+    return true;
+}
+
 static ptrdiff_t megh__loop_find_slot(const MeghEventLoop *loop, MeghSock sock) {
-    for (size_t i = 0; i < loop->cap; i++) {
-        if (loop->slots[i].active && loop->slots[i].sock.fd == sock.fd) {
-            return (ptrdiff_t)i;
+    if (!loop->fd_tab || loop->fd_cap == 0) {
+        return -1;
+    }
+    size_t mask = loop->fd_cap - 1;
+    size_t pos = megh__fd_hash(sock.fd) & mask;
+    for (;;) {
+        const MeghFdEntry *e = &loop->fd_tab[pos];
+        if (e->state == 0) {
+            return -1;
+        }
+        if (e->state == 1 && e->fd == sock.fd) {
+            return (ptrdiff_t)e->slot_idx;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+static bool megh__loop_map_insert(MeghEventLoop *loop, uintptr_t fd,
+                                  size_t slot_idx) {
+    if ((loop->fd_count + loop->fd_tombs + 1) * 10 >= loop->fd_cap * 7) {
+        size_t nc = (loop->fd_count * 2 >= loop->fd_cap) ? loop->fd_cap * 2
+                                                         : loop->fd_cap;
+        if (!megh__loop_rehash(loop, nc)) {
+            return false;
         }
     }
-    return -1;
+    size_t mask = loop->fd_cap - 1;
+    size_t pos = megh__fd_hash(fd) & mask;
+    size_t first_tomb = (size_t)-1;
+    for (;;) {
+        MeghFdEntry *e = &loop->fd_tab[pos];
+        if (e->state == 0) {
+            size_t dst = (first_tomb != (size_t)-1) ? first_tomb : pos;
+            if (loop->fd_tab[dst].state == 2) {
+                loop->fd_tombs--;
+            }
+            loop->fd_tab[dst].fd = fd;
+            loop->fd_tab[dst].slot_idx = slot_idx;
+            loop->fd_tab[dst].state = 1;
+            loop->fd_count++;
+            return true;
+        }
+        if (e->state == 2 && first_tomb == (size_t)-1) {
+            first_tomb = pos;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+static void megh__loop_map_remove(MeghEventLoop *loop, uintptr_t fd) {
+    size_t mask = loop->fd_cap - 1;
+    size_t pos = megh__fd_hash(fd) & mask;
+    for (;;) {
+        MeghFdEntry *e = &loop->fd_tab[pos];
+        if (e->state == 0) {
+            return;
+        }
+        if (e->state == 1 && e->fd == fd) {
+            e->state = 2;
+            loop->fd_count--;
+            loop->fd_tombs++;
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
 }
 
 static ptrdiff_t megh__loop_alloc_slot(MeghEventLoop *loop) {
-    for (size_t i = 0; i < loop->cap; i++) {
-        if (!loop->slots[i].active) {
-            return (ptrdiff_t)i;
-        }
+    if (loop->free_head >= 0) {
+        ptrdiff_t idx = loop->free_head;
+        loop->free_head = loop->slots[idx].next_free;
+        return idx;
     }
-    size_t new_cap = loop->cap ? loop->cap * 2 : 64;
+    size_t old_cap = loop->cap;
+    size_t new_cap = old_cap ? old_cap * 2 : 64;
     MeghLoopSlot *grown =
         (MeghLoopSlot *)realloc(loop->slots, new_cap * sizeof(MeghLoopSlot));
     if (!grown) {
         return -1;
     }
-    memset(grown + loop->cap, 0, (new_cap - loop->cap) * sizeof(MeghLoopSlot));
-    size_t idx = loop->cap;
+    memset(grown + old_cap, 0, (new_cap - old_cap) * sizeof(MeghLoopSlot));
+    for (size_t i = old_cap + 1; i + 1 < new_cap; i++) {
+        grown[i].next_free = (ptrdiff_t)(i + 1);
+    }
+    grown[new_cap - 1].next_free = -1;
     loop->slots = grown;
     loop->cap = new_cap;
-    return (ptrdiff_t)idx;
+    loop->free_head = (old_cap + 1 < new_cap) ? (ptrdiff_t)(old_cap + 1) : -1;
+    return (ptrdiff_t)old_cap;
+}
+
+static void megh__loop_free_slot(MeghEventLoop *loop, ptrdiff_t idx) {
+    loop->slots[idx].active = false;
+    loop->slots[idx].next_free = loop->free_head;
+    loop->free_head = idx;
 }
 
 MeghEventLoop *megh_loop_create(int max_events) {
@@ -2292,14 +2520,24 @@ MeghEventLoop *megh_loop_create(int max_events) {
     loop->max_events = max_events;
     loop->cap = 64;
     loop->slots = (MeghLoopSlot *)calloc(loop->cap, sizeof(MeghLoopSlot));
-    if (!loop->slots) {
+    loop->fd_cap = 128;
+    loop->fd_tab = (MeghFdEntry *)calloc(loop->fd_cap, sizeof(MeghFdEntry));
+    if (!loop->slots || !loop->fd_tab) {
+        free(loop->slots);
+        free(loop->fd_tab);
         free(loop);
         return NULL;
     }
+    for (size_t i = 0; i + 1 < loop->cap; i++) {
+        loop->slots[i].next_free = (ptrdiff_t)(i + 1);
+    }
+    loop->slots[loop->cap - 1].next_free = -1;
+    loop->free_head = 0;
 #if defined(__linux__)
     loop->backend_fd = epoll_create1(EPOLL_CLOEXEC);
     if (loop->backend_fd < 0) {
         free(loop->slots);
+        free(loop->fd_tab);
         free(loop);
         return NULL;
     }
@@ -2307,6 +2545,7 @@ MeghEventLoop *megh_loop_create(int max_events) {
     loop->backend_fd = kqueue();
     if (loop->backend_fd < 0) {
         free(loop->slots);
+        free(loop->fd_tab);
         free(loop);
         return NULL;
     }
@@ -2324,6 +2563,7 @@ void megh_loop_destroy(MeghEventLoop *loop) {
     }
 #endif
     free(loop->slots);
+    free(loop->fd_tab);
     free(loop);
 }
 
@@ -2334,6 +2574,10 @@ bool megh_loop_add(MeghEventLoop *loop, MeghSock sock, int events,
     }
     ptrdiff_t idx = megh__loop_alloc_slot(loop);
     if (idx < 0) {
+        return false;
+    }
+    if (!megh__loop_map_insert(loop, sock.fd, (size_t)idx)) {
+        megh__loop_free_slot(loop, idx);
         return false;
     }
 #if defined(__linux__)
@@ -2347,6 +2591,8 @@ bool megh_loop_add(MeghEventLoop *loop, MeghSock sock, int events,
     }
     ev.data.u32 = (uint32_t)idx;
     if (epoll_ctl(loop->backend_fd, EPOLL_CTL_ADD, (int)sock.fd, &ev) != 0) {
+        megh__loop_map_remove(loop, sock.fd);
+        megh__loop_free_slot(loop, idx);
         return false;
     }
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
@@ -2361,6 +2607,8 @@ bool megh_loop_add(MeghEventLoop *loop, MeghSock sock, int events,
                0, 0, (void *)(uintptr_t)idx);
     }
     if (n > 0 && kevent(loop->backend_fd, kev, n, NULL, 0, NULL) != 0) {
+        megh__loop_map_remove(loop, sock.fd);
+        megh__loop_free_slot(loop, idx);
         return false;
     }
 #endif
@@ -2428,7 +2676,8 @@ bool megh_loop_del(MeghEventLoop *loop, MeghSock sock) {
         (void)kevent(loop->backend_fd, &kev[i], 1, NULL, 0, NULL);
     }
 #endif
-    loop->slots[idx].active = false;
+    megh__loop_map_remove(loop, sock.fd);
+    megh__loop_free_slot(loop, idx);
     return true;
 }
 
@@ -2572,6 +2821,7 @@ int megh_loop_wait(MeghEventLoop *loop, MeghLoopEvent *out_events, int max_out,
 
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2597,6 +2847,47 @@ static void json_skip_ws(MeghJsonParser *p) {
             break;
         }
     }
+}
+
+static bool json_parse_hex4(const uint8_t *p, uint32_t *out_cp) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t c = p[i];
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9') {
+            d = (uint32_t)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = (uint32_t)(10 + c - 'a');
+        } else if (c >= 'A' && c <= 'F') {
+            d = (uint32_t)(10 + c - 'A');
+        } else {
+            return false;
+        }
+        v = (v << 4) | d;
+    }
+    *out_cp = v;
+    return true;
+}
+
+static size_t json_encode_utf8(uint32_t cp, uint8_t *dst) {
+    if (cp <= 0x7F) {
+        dst[0] = (uint8_t)cp;
+        return 1;
+    } else if (cp <= 0x7FF) {
+        dst[0] = (uint8_t)(0xC0 | (cp >> 6));
+        dst[1] = (uint8_t)(0x80 | (cp & 0x3F));
+        return 2;
+    } else if (cp <= 0xFFFF) {
+        dst[0] = (uint8_t)(0xE0 | (cp >> 12));
+        dst[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        dst[2] = (uint8_t)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    dst[0] = (uint8_t)(0xF0 | (cp >> 18));
+    dst[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+    dst[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+    dst[3] = (uint8_t)(0x80 | (cp & 0x3F));
+    return 4;
 }
 
 static bool json_parse_string(MeghJsonParser *p, MeghStr8 *out) {
@@ -2640,7 +2931,36 @@ static bool json_parse_string(MeghJsonParser *p, MeghStr8 *out) {
             case 'n':  buf[w++] = '\n'; break;
             case 'r':  buf[w++] = '\r'; break;
             case 't':  buf[w++] = '\t'; break;
-            default:   buf[w++] = p->src[i]; break;
+            case 'u': {
+                if (i + 4 >= raw_end) {
+                    return false;
+                }
+                uint32_t cp = 0;
+                if (!json_parse_hex4(&p->src[i + 1], &cp)) {
+                    return false;
+                }
+                i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (i + 6 < raw_end && p->src[i + 1] == '\\' &&
+                        p->src[i + 2] == 'u') {
+                        uint32_t lo = 0;
+                        if (!json_parse_hex4(&p->src[i + 3], &lo) ||
+                            lo < 0xDC00 || lo > 0xDFFF) {
+                            return false;
+                        }
+                        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        i += 6;
+                    } else {
+                        return false;
+                    }
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    return false;
+                }
+                w += json_encode_utf8(cp, &buf[w]);
+                break;
+            }
+            default:
+                return false;
             }
         } else {
             buf[w++] = c;
@@ -2967,6 +3287,9 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
     }
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
+        if (strcmp(arg, "--") == 0) {
+            break;
+        }
         if (strncmp(arg, "--", 2) == 0) {
             const char *name = arg + 2;
             const char *eq = strchr(name, '=');
@@ -3000,32 +3323,35 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
                 return false;
             }
         } else if (arg[0] == '-' && arg[1] != '\0') {
-            char ch = arg[1];
-            bool matched = false;
-            for (size_t j = 0; j < opt_count; j++) {
-                if (opts[j].short_name == ch) {
-                    opts[j].present = true;
-                    if (opts[j].takes_value) {
-                        if (arg[2] != '\0') {
-                            opts[j].value = arg + 2;
-                        } else if (i + 1 < argc) {
-                            opts[j].value = argv[++i];
-                        } else {
-                            if (out_err) {
-                                *out_err = "missing option value";
+            for (size_t k = 1; arg[k] != '\0'; k++) {
+                char ch = arg[k];
+                bool matched = false;
+                for (size_t j = 0; j < opt_count; j++) {
+                    if (opts[j].short_name == ch) {
+                        opts[j].present = true;
+                        if (opts[j].takes_value) {
+                            if (arg[k + 1] != '\0') {
+                                opts[j].value = arg + k + 1;
+                                k = strlen(arg) - 1; /* consumed rest of arg */
+                            } else if (i + 1 < argc) {
+                                opts[j].value = argv[++i];
+                            } else {
+                                if (out_err) {
+                                    *out_err = "missing option value";
+                                }
+                                return false;
                             }
-                            return false;
                         }
+                        matched = true;
+                        break;
                     }
-                    matched = true;
-                    break;
                 }
-            }
-            if (!matched) {
-                if (out_err) {
-                    *out_err = arg;
+                if (!matched) {
+                    if (out_err) {
+                        *out_err = arg;
+                    }
+                    return false;
                 }
-                return false;
             }
         }
     }
@@ -3110,9 +3436,20 @@ static bool http_decode_chunked(MeghArena *arena, MeghStr8 raw_body,
         }
         pos += (size_t)crlf + 2;
         if (chunk_sz == 0) {
-            if (pos + 2 > raw_body.len ||
-                raw_body.data[pos] != '\r' || raw_body.data[pos + 1] != '\n') {
-                return false;
+            /* Consume optional trailer lines until an empty CRLF line. */
+            for (;;) {
+                if (pos + 2 > raw_body.len) {
+                    return false;
+                }
+                if (raw_body.data[pos] == '\r' && raw_body.data[pos + 1] == '\n') {
+                    break;
+                }
+                MeghStr8 trem = megh_str8_slice(raw_body, pos, raw_body.len);
+                ptrdiff_t tcrlf = megh_str8_find(trem, MEGH_STR("\r\n"));
+                if (tcrlf <= 0) {
+                    return false;
+                }
+                pos += (size_t)tcrlf + 2;
             }
             size_t len = megh_vec_len(out);
             megh_vec_push(arena, out, 0);
@@ -3184,6 +3521,7 @@ bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
         return false;
     }
 
+    bool has_cl_header = false;
     if (line_end >= 0) {
         size_t pos = (size_t)line_end + 2;
         while (pos < head.len) {
@@ -3195,13 +3533,26 @@ bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
             if (colon <= 0) {
                 return false;
             }
-            MeghStr8 k = megh_str8_trim(megh_str8_slice(line, 0, (size_t)colon));
+            MeghStr8 k_raw = megh_str8_slice(line, 0, (size_t)colon);
+            for (size_t i = 0; i < k_raw.len; i++) {
+                uint8_t c = k_raw.data[i];
+                if (c <= 0x20 || c == 0x7f) {
+                    return false;
+                }
+            }
+            MeghStr8 k = k_raw;
             MeghStr8 v = megh_str8_trim(
                 megh_str8_slice(line, (size_t)colon + 1, line.len));
-            if (k.len == 0 || http_has_ctl(k) || http_has_ctl(v)) {
+            if (k.len == 0 || http_has_ctl(v)) {
                 return false;
             }
             MeghStr8 k_low = http_lower_ascii(arena, k);
+            if (megh_str8_eq(k_low, MEGH_STR("content-length"))) {
+                if (has_cl_header) {
+                    return false;
+                }
+                has_cl_header = true;
+            }
             const char *v_cstr = megh_str8_to_cstr(arena, v);
             megh_map_set(out_req->headers, k_low, (void *)v_cstr);
             if (next < 0) {
@@ -3217,6 +3568,10 @@ bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
     bool found_cl = false;
     const char *cl = (const char *)megh_map_get(
         out_req->headers, MEGH_STR("content-length"), &found_cl);
+
+    if (found_te && found_cl) {
+        return false;
+    }
 
     if (found_te && te) {
         MeghStr8 te_low = http_lower_ascii(arena, megh_str8_from_cstr(te));
@@ -3278,20 +3633,37 @@ bool megh_http_dispatch(const MeghHttpRouter *router, const MeghHttpReq *req,
     if (!router || !req || !arena || !out_response) {
         return false;
     }
+    MeghStr8 route_path = req->path;
+    ptrdiff_t qmark = megh_str8_find(route_path, MEGH_STR("?"));
+    if (qmark >= 0) {
+        route_path = megh_str8_slice(route_path, 0, (size_t)qmark);
+    }
     size_t n = megh_vec_len(router->routes);
     for (size_t i = 0; i < n; i++) {
         if (megh_str8_eq(router->routes[i].method, req->method) &&
-            megh_str8_eq(router->routes[i].path, req->path)) {
+            megh_str8_eq(router->routes[i].path, route_path)) {
             MeghStr8 status = MEGH_STR("200 OK");
             MeghStr8 body = MEGH_STR("");
             router->routes[i].handler(req, arena, &status, &body,
                                       router->routes[i].user_data);
             const char *st_c = megh_str8_to_cstr(arena, status);
-            const char *bd_c = megh_str8_to_cstr(arena, body);
-            *out_response = megh_str8_fmt(
+            MeghStr8 hdr = megh_str8_fmt(
                 arena,
-                "HTTP/1.1 %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                st_c ? st_c : "200 OK", body.len, bd_c ? bd_c : "");
+                "HTTP/1.1 %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                st_c ? st_c : "200 OK", body.len);
+            size_t total = hdr.len + body.len;
+            uint8_t *buf = (uint8_t *)megh_arena_alloc(arena, total + 1);
+            if (!buf) {
+                return false;
+            }
+            if (hdr.len > 0) {
+                memcpy(buf, hdr.data, hdr.len);
+            }
+            if (body.len > 0 && body.data) {
+                memcpy(buf + hdr.len, body.data, body.len);
+            }
+            buf[total] = '\0';
+            *out_response = (MeghStr8){buf, total};
             return true;
         }
     }
@@ -3304,15 +3676,16 @@ bool megh_http_dispatch(const MeghHttpRouter *router, const MeghHttpReq *req,
  * Structured Logger
  */
 
-static MeghLogLevel g_megh_log_level = MEGH_LOG_INFO;
+static atomic_int g_megh_log_level = MEGH_LOG_INFO;
 
 void megh_log_set_level(MeghLogLevel level) {
-    g_megh_log_level = level;
+    atomic_store_explicit(&g_megh_log_level, (int)level, memory_order_relaxed);
 }
 
 void megh_log(MeghLogLevel level, const char *file, int line, const char *fmt,
               ...) {
-    if (level < g_megh_log_level || !fmt) {
+    if ((int)level < atomic_load_explicit(&g_megh_log_level, memory_order_relaxed) ||
+        !fmt) {
         return;
     }
     const char *tag = "INFO";
@@ -3322,12 +3695,30 @@ void megh_log(MeghLogLevel level, const char *file, int line, const char *fmt,
     case MEGH_LOG_WARN:  tag = "WARN";  break;
     case MEGH_LOG_ERROR: tag = "ERROR"; break;
     }
-    fprintf(stderr, "[%s] %s:%d: ", tag, file ? file : "?", line);
+    char line_buf[1024];
+    int n1 = snprintf(line_buf, sizeof(line_buf), "[%s] %s:%d: ", tag,
+                      file ? file : "?", line);
+    if (n1 < 0) {
+        return;
+    }
+    size_t pos = (size_t)n1 < sizeof(line_buf) ? (size_t)n1 : sizeof(line_buf) - 1;
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    int n2 = vsnprintf(line_buf + pos, sizeof(line_buf) - pos, fmt, ap);
     va_end(ap);
-    fputc('\n', stderr);
+    if (n2 > 0) {
+        pos += (size_t)n2;
+        if (pos >= sizeof(line_buf)) {
+            pos = sizeof(line_buf) - 1;
+        }
+    }
+    if (pos + 1 < sizeof(line_buf)) {
+        line_buf[pos++] = '\n';
+    } else {
+        line_buf[sizeof(line_buf) - 1] = '\n';
+        pos = sizeof(line_buf);
+    }
+    fwrite(line_buf, 1, pos, stderr);
 }
 
 #endif /* MEGH_IMPLEMENTATION */

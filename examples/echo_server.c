@@ -21,7 +21,7 @@ int main(void) {
            (unsigned)megh_sock_local_port(listener));
 
     const char *http_ok =
-        "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nhello from megh";
+        "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\nhello from megh";
 
     for (;;) {
         MeghPollFd pfd = {listener, MEGH_POLL_IN, 0};
