@@ -14,7 +14,7 @@ int main(void) {
     MeghArena *arena = megh_arena_create(64 * 1024);
 
     MEGH_SCRATCH_SCOPE(arena) {
-        MeghStr8 msg = megh_str8_fmt(arena, "megh %d.%d.%d", 0, 1, 0);
+        MeghStr8 msg = megh_str8_fmt(arena, "megh %d.%d.%d", 1, 0, 0);
         printf("%.*s\n", (int)msg.len, msg.data);
     }
 
