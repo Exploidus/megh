@@ -134,10 +134,15 @@ void *megh__vec_grow(void *vec, MeghArena *arena, size_t elem_size,
 #define megh_vec_hdr(v) (((MeghVecHeader *)(v)) - 1)
 #define megh_vec_len(v) ((v) ? megh_vec_hdr(v)->len : 0)
 #define megh_vec_cap(v) ((v) ? megh_vec_hdr(v)->cap : 0)
+#ifdef __cplusplus
+#define megh__vec_cast(v, expr) static_cast<decltype(+v)>(expr)
+#else
+#define megh__vec_cast(v, expr) (expr)
+#endif
 #define megh_vec_push(arena, v, val)                                            \
     do {                                                                       \
         if (!(v) || megh_vec_len(v) >= megh_vec_cap(v)) {                        \
-            (v) = megh__vec_grow((v), (arena), sizeof(*(v)), 1);                \
+            (v) = megh__vec_cast(v, megh__vec_grow((v), (arena), sizeof(*(v)), 1)); \
         }                                                                      \
         (v)[megh_vec_hdr(v)->len++] = (val);                                    \
     } while (0)
@@ -291,6 +296,7 @@ struct MeghJsonVal {
 
 MeghJsonVal *megh_json_parse(MeghArena *arena, MeghStr8 input, bool *out_ok);
 const MeghJsonVal *megh_json_get(const MeghJsonVal *obj, const char *key);
+MeghStr8 megh_json_stringify(MeghArena *arena, const MeghJsonVal *val);
 
 typedef struct MeghCliOpt {
     const char *long_name;

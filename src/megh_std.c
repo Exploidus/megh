@@ -276,6 +276,110 @@ const MeghJsonVal *megh_json_get(const MeghJsonVal *obj, const char *key) {
     return NULL;
 }
 
+static void json_buf_push_str(MeghArena *arena, MeghVec(char) *buf,
+                              const char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        megh_vec_push(arena, *buf, s[i]);
+    }
+}
+
+static void json_buf_push_escaped(MeghArena *arena, MeghVec(char) *buf,
+                                  MeghStr8 s) {
+    megh_vec_push(arena, *buf, '"');
+    for (size_t i = 0; i < s.len; i++) {
+        uint8_t c = s.data[i];
+        switch (c) {
+        case '"':  json_buf_push_str(arena, buf, "\\\"", 2); break;
+        case '\\': json_buf_push_str(arena, buf, "\\\\", 2); break;
+        case '\b': json_buf_push_str(arena, buf, "\\b", 2); break;
+        case '\f': json_buf_push_str(arena, buf, "\\f", 2); break;
+        case '\n': json_buf_push_str(arena, buf, "\\n", 2); break;
+        case '\r': json_buf_push_str(arena, buf, "\\r", 2); break;
+        case '\t': json_buf_push_str(arena, buf, "\\t", 2); break;
+        default:
+            if (c < 0x20) {
+                char esc[7];
+                int n = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                if (n > 0) {
+                    json_buf_push_str(arena, buf, esc, (size_t)n);
+                }
+            } else {
+                megh_vec_push(arena, *buf, (char)c);
+            }
+            break;
+        }
+    }
+    megh_vec_push(arena, *buf, '"');
+}
+
+static void json_write_val(MeghArena *arena, MeghVec(char) *buf,
+                           const MeghJsonVal *v, int depth) {
+    if (!v || depth > 128) {
+        json_buf_push_str(arena, buf, "null", 4);
+        return;
+    }
+    switch (v->type) {
+    case MEGH_JSON_NULL:
+        json_buf_push_str(arena, buf, "null", 4);
+        break;
+    case MEGH_JSON_BOOL:
+        if (v->as.boolean) {
+            json_buf_push_str(arena, buf, "true", 4);
+        } else {
+            json_buf_push_str(arena, buf, "false", 5);
+        }
+        break;
+    case MEGH_JSON_NUMBER: {
+        char num[64];
+        int n = snprintf(num, sizeof(num), "%.15g", v->as.number);
+        if (n > 0) {
+            json_buf_push_str(arena, buf, num, (size_t)n);
+        }
+        break;
+    }
+    case MEGH_JSON_STRING:
+        json_buf_push_escaped(arena, buf, v->as.str);
+        break;
+    case MEGH_JSON_ARRAY: {
+        megh_vec_push(arena, *buf, '[');
+        size_t n = megh_vec_len(v->as.arr);
+        for (size_t i = 0; i < n; i++) {
+            if (i > 0) {
+                megh_vec_push(arena, *buf, ',');
+            }
+            json_write_val(arena, buf, v->as.arr[i], depth + 1);
+        }
+        megh_vec_push(arena, *buf, ']');
+        break;
+    }
+    case MEGH_JSON_OBJECT: {
+        megh_vec_push(arena, *buf, '{');
+        size_t n = megh_vec_len(v->as.obj);
+        for (size_t i = 0; i < n; i++) {
+            if (i > 0) {
+                megh_vec_push(arena, *buf, ',');
+            }
+            json_buf_push_escaped(arena, buf, v->as.obj[i].key);
+            megh_vec_push(arena, *buf, ':');
+            json_write_val(arena, buf, v->as.obj[i].val, depth + 1);
+        }
+        megh_vec_push(arena, *buf, '}');
+        break;
+    }
+    }
+}
+
+MeghStr8 megh_json_stringify(MeghArena *arena, const MeghJsonVal *val) {
+    if (!arena || !val) {
+        return (MeghStr8){NULL, 0};
+    }
+    MeghVec(char) buf = NULL;
+    json_write_val(arena, &buf, val, 0);
+    size_t len = megh_vec_len(buf);
+    megh_vec_push(arena, buf, '\0');
+    return (MeghStr8){(const uint8_t *)buf, len};
+}
+
 /*
  * CLI Flag Parser
  */

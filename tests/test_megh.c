@@ -274,6 +274,24 @@ static void test_json_and_cli_parsers(void) {
     assert(items && items->type == MEGH_JSON_ARRAY &&
            megh_vec_len(items->as.arr) == 2);
 
+    MeghStr8 dumped = megh_json_stringify(arena, root);
+    assert(dumped.len > 0);
+    bool ok2 = false;
+    MeghJsonVal *roundtrip = megh_json_parse(arena, dumped, &ok2);
+    assert(ok2 && roundtrip != NULL && roundtrip->type == MEGH_JSON_OBJECT);
+    assert(megh_str8_eq(megh_json_get(roundtrip, "name")->as.str,
+                        MEGH_STR("megh")));
+
+    /* Malformed JSON inputs must fail cleanly */
+    const char *bad_json[] = {"", "   ", "{", "{\"a\":}", "[1,2", "\"unterminated",
+                              "{\"a\":1} trailing", "123abc"};
+    for (size_t i = 0; i < MEGH_ARRAY_LEN(bad_json); i++) {
+        bool bad_ok = true;
+        MeghJsonVal *bv =
+            megh_json_parse(arena, megh_str8_from_cstr(bad_json[i]), &bad_ok);
+        assert(!bad_ok && bv == NULL);
+    }
+
     char *argv_fake[] = {"prog", "--port=8080", "-v"};
     MeghCliOpt opts[] = {
         {"port", 'p', true, NULL, false},
@@ -315,6 +333,20 @@ static void test_dir_proc_http_and_logger(void) {
     assert(megh_http_dispatch(router, &req, arena, &resp));
     assert(megh_str8_find(resp, MEGH_STR("200 OK")) >= 0);
     assert(megh_str8_find(resp, MEGH_STR("hello megh")) >= 0);
+
+    /* Unmatched route returns false */
+    MeghHttpReq req_404;
+    assert(megh_http_parse_request(
+        arena, MEGH_STR("GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        &req_404));
+    MeghStr8 resp_404 = {NULL, 0};
+    assert(!megh_http_dispatch(router, &req_404, arena, &resp_404));
+
+    /* Malformed HTTP requests must fail cleanly */
+    MeghHttpReq bad_req;
+    assert(!megh_http_parse_request(arena, MEGH_STR(""), &bad_req));
+    assert(!megh_http_parse_request(arena, MEGH_STR("GARBAGE"), &bad_req));
+    assert(!megh_http_parse_request(arena, MEGH_STR("GET /onlytwo"), &bad_req));
 
     megh_log_set_level(MEGH_LOG_WARN);
     MEGH_LOG_INFO("suppressed info %d", 1);

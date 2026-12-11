@@ -27,6 +27,31 @@ jobs:
         run: |
           ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/megh_core.c src/megh_os.c src/megh_sock.c src/megh_std.c examples/bench_arena.c -pthread -o bench_arena
           ./bench_arena
+      - name: Build Examples & Verify C++ Compatibility (${{ matrix.cc }})
+        run: |
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Iinclude src/megh_core.c src/megh_os.c src/megh_sock.c src/megh_std.c examples/echo_server.c -pthread -o echo_server
+          ${{ matrix.cc }} -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -c src/megh_core.c src/megh_os.c src/megh_sock.c src/megh_std.c
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude -x c++ -c -o test_cpp.o - <<< '#include "megh.h"'$'\n''int main(void){MeghArena *a=megh_arena_create(1024);MeghVec(int) v=nullptr;megh_vec_push(a,v,1);megh_arena_destroy(a);return 0;}'
+          g++ test_cpp.o megh_core.o megh_os.o megh_sock.o megh_std.o -pthread -o test_cpp
+          ./test_cpp
+      - name: Build & Test with TSan (${{ matrix.cc }})
+        run: |
+          ${{ matrix.cc }} -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=thread -Iinclude src/megh_core.c src/megh_os.c src/megh_sock.c src/megh_std.c tests/test_megh.c -pthread -o test_megh_tsan
+          ./test_megh_tsan
+
+  macos-clang:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Test with ASan + UBSan (clang)
+        run: |
+          clang -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude src/megh_core.c src/megh_os.c src/megh_sock.c src/megh_std.c tests/test_megh.c -pthread -o test_megh
+          ./test_megh
+      - name: Build & Test Amalgamated Single-Header (clang)
+        run: |
+          python3 scripts/amalgamate.py
+          clang -std=c11 -O2 -Wall -Wextra -Werror -I. tests/test_amalgamated.c -pthread -o test_amalg
+          ./test_amalg
 
   windows-mingw:
     runs-on: windows-latest
