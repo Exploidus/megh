@@ -30,7 +30,7 @@ Link `-pthread` on POSIX or `-lws2_32` on Windows.
 - **Memory**: `MeghArena` / `MEGH_SCRATCH_SCOPE` (chunked linear), `MeghVmArena` (`mmap` / `VirtualAlloc`), `MeghPool` / `MeghHandle` (generation-indexed)
 - **Containers & Strings**: `MeghStr8` (fat-pointer slices), `MeghVec(T)`, `MeghMap` (open-addressing)
 - **Concurrency**: `MeghRing` (lock-free SPSC), `MeghThread`, `MeghChan`, `MeghThreadPool`
-- **Networking**: `MeghSock` (TCP/UDP) and `megh_poll`
+- **Networking**: `MeghSock` (TCP/UDP), `megh_poll`, `MeghEventLoop` (`epoll` / `kqueue` / `WSAPoll`)
 - **OS & App**: `megh_file_*`, `megh_dir_list`, `megh_proc_run`, `megh_json_parse`, `megh_cli_parse`, `MeghHttpRouter`, `MEGH_LOG_*`, `MEGH_TEST_*`
 
 ## Build & Test

@@ -342,14 +342,94 @@ static void test_dir_proc_http_and_logger(void) {
     MeghStr8 resp_404 = {NULL, 0};
     assert(!megh_http_dispatch(router, &req_404, arena, &resp_404));
 
+    /* Content-Length & Transfer-Encoding: chunked */
+    MeghHttpReq req_cl;
+    assert(megh_http_parse_request(
+        arena,
+        MEGH_STR("POST /data HTTP/1.1\r\nContent-Length: 5\r\n\r\nhelloEXTRA"),
+        &req_cl));
+    assert(megh_str8_eq(req_cl.body, MEGH_STR("hello")));
+
+    MeghHttpReq req_chunked;
+    assert(megh_http_parse_request(
+        arena,
+        MEGH_STR("POST /chunk HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+        &req_chunked));
+    assert(megh_str8_eq(req_chunked.body, MEGH_STR("hello world")));
+
     /* Malformed HTTP requests must fail cleanly */
     MeghHttpReq bad_req;
     assert(!megh_http_parse_request(arena, MEGH_STR(""), &bad_req));
     assert(!megh_http_parse_request(arena, MEGH_STR("GARBAGE"), &bad_req));
     assert(!megh_http_parse_request(arena, MEGH_STR("GET /onlytwo"), &bad_req));
+    assert(!megh_http_parse_request(
+        arena, MEGH_STR("GET / HTTP/9.9\r\nHost: a\r\n\r\n"), &bad_req));
+    assert(!megh_http_parse_request(
+        arena, MEGH_STR("POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\nhi"),
+        &bad_req));
+    assert(!megh_http_parse_request(
+        arena,
+        MEGH_STR("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi"),
+        &bad_req));
 
     megh_log_set_level(MEGH_LOG_WARN);
     MEGH_LOG_INFO("suppressed info %d", 1);
+    megh_arena_destroy(arena);
+}
+
+static void test_event_loop_and_parser_fuzz(void) {
+    assert(megh_net_init());
+    MeghSock listener = megh_tcp_listen("127.0.0.1", 0, 4);
+    assert(listener.valid);
+    uint16_t port = megh_sock_local_port(listener);
+    MeghSock client = megh_tcp_connect("127.0.0.1", port);
+    assert(client.valid);
+    MeghSock server = megh_tcp_accept(listener);
+    assert(server.valid);
+
+    MeghEventLoop *loop = megh_loop_create(16);
+    assert(loop != NULL);
+    int marker = 77;
+    assert(megh_loop_add(loop, server, MEGH_POLL_IN, &marker));
+    assert(megh_sock_write(client, "ping", 4) == 4);
+
+    MeghLoopEvent evs[4];
+    int n = megh_loop_wait(loop, evs, 4, 1000);
+    assert(n == 1 && evs[0].sock.fd == server.fd &&
+           evs[0].user_data == &marker && (evs[0].revents & MEGH_POLL_IN));
+    assert(megh_loop_mod(loop, server, MEGH_POLL_OUT, &marker));
+    assert(megh_loop_del(loop, server));
+    megh_loop_destroy(loop);
+
+    megh_sock_close(server);
+    megh_sock_close(client);
+    megh_sock_close(listener);
+    megh_net_shutdown();
+
+    /* Deterministic mutated input stress test for JSON & HTTP parsers */
+    MeghArena *arena = megh_arena_create(32 * 1024);
+    uint8_t buf[128];
+    uint32_t rng = 0x9e3779b9u;
+    for (int iter = 0; iter < 1500; iter++) {
+        size_t len = (size_t)(rng % sizeof(buf));
+        for (size_t i = 0; i < len; i++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            buf[i] = (uint8_t)(rng & 0xffu);
+        }
+        MEGH_SCRATCH_SCOPE(arena) {
+            MeghStr8 in = {buf, len};
+            bool ok = false;
+            MeghJsonVal *jv = megh_json_parse(arena, in, &ok);
+            if (ok && jv) {
+                (void)megh_json_stringify(arena, jv);
+            }
+            MeghHttpReq hr;
+            (void)megh_http_parse_request(arena, in, &hr);
+        }
+    }
     megh_arena_destroy(arena);
 }
 
@@ -373,6 +453,8 @@ int main(void) {
     test_json_and_cli_parsers();
     MEGH_TEST("dir_proc_http_logger");
     test_dir_proc_http_and_logger();
+    MEGH_TEST("event_loop_and_parser_fuzz");
+    test_event_loop_and_parser_fuzz();
     MEGH_ASSERT_EQ(1, 1);
     MEGH_TEST_SUMMARY();
     printf("All megh C11 tests passed cleanly.\n");

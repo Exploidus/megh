@@ -235,6 +235,26 @@ void megh_sock_close(MeghSock sock);
 int megh_poll(MeghPollFd *fds, size_t count, int timeout_ms);
 
 /*
+ * Scalable Event Loop (epoll on Linux, kqueue on macOS/BSD, WSAPoll on Windows)
+ */
+
+typedef struct MeghEventLoop MeghEventLoop;
+
+typedef struct MeghLoopEvent {
+    MeghSock sock;
+    void *user_data;
+    int revents;
+} MeghLoopEvent;
+
+MeghEventLoop *megh_loop_create(int max_events);
+void megh_loop_destroy(MeghEventLoop *loop);
+bool megh_loop_add(MeghEventLoop *loop, MeghSock sock, int events, void *user_data);
+bool megh_loop_mod(MeghEventLoop *loop, MeghSock sock, int events, void *user_data);
+bool megh_loop_del(MeghEventLoop *loop, MeghSock sock);
+int megh_loop_wait(MeghEventLoop *loop, MeghLoopEvent *out_events, int max_out,
+                   int timeout_ms);
+
+/*
  * Virtual-Memory Backed Arena (mmap / VirtualAlloc)
  */
 

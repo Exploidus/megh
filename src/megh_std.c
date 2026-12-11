@@ -466,6 +466,113 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
  * Minimal HTTP/1.1 Parser & Router
  */
 
+static MeghStr8 http_lower_ascii(MeghArena *arena, MeghStr8 s) {
+    uint8_t *buf = (uint8_t *)megh_arena_alloc(arena, s.len + 1);
+    if (!buf) {
+        return (MeghStr8){NULL, 0};
+    }
+    for (size_t i = 0; i < s.len; i++) {
+        uint8_t c = s.data[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+    }
+    buf[s.len] = '\0';
+    return (MeghStr8){buf, s.len};
+}
+
+static bool http_parse_u64_strict(const char *s, size_t *out_val) {
+    if (!s || *s == '\0') {
+        return false;
+    }
+    size_t val = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        size_t d = (size_t)(*p - '0');
+        if (val > (SIZE_MAX - d) / 10) {
+            return false;
+        }
+        val = val * 10 + d;
+    }
+    *out_val = val;
+    return true;
+}
+
+static bool http_decode_chunked(MeghArena *arena, MeghStr8 raw_body,
+                                MeghStr8 *out_decoded) {
+    MeghVec(uint8_t) out = NULL;
+    size_t pos = 0;
+    for (;;) {
+        if (pos >= raw_body.len) {
+            return false;
+        }
+        MeghStr8 rem = megh_str8_slice(raw_body, pos, raw_body.len);
+        ptrdiff_t crlf = megh_str8_find(rem, MEGH_STR("\r\n"));
+        if (crlf <= 0) {
+            return false;
+        }
+        MeghStr8 sz_line = megh_str8_slice(rem, 0, (size_t)crlf);
+        ptrdiff_t semi = megh_str8_find(sz_line, MEGH_STR(";"));
+        if (semi >= 0) {
+            sz_line = megh_str8_slice(sz_line, 0, (size_t)semi);
+        }
+        sz_line = megh_str8_trim(sz_line);
+        if (sz_line.len == 0) {
+            return false;
+        }
+        size_t chunk_sz = 0;
+        for (size_t i = 0; i < sz_line.len; i++) {
+            uint8_t c = sz_line.data[i];
+            size_t hex = 0;
+            if (c >= '0' && c <= '9') {
+                hex = (size_t)(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                hex = (size_t)(10 + c - 'a');
+            } else if (c >= 'A' && c <= 'F') {
+                hex = (size_t)(10 + c - 'A');
+            } else {
+                return false;
+            }
+            if (chunk_sz > (SIZE_MAX - hex) / 16) {
+                return false;
+            }
+            chunk_sz = chunk_sz * 16 + hex;
+        }
+        pos += (size_t)crlf + 2;
+        if (chunk_sz == 0) {
+            if (pos + 2 > raw_body.len ||
+                raw_body.data[pos] != '\r' || raw_body.data[pos + 1] != '\n') {
+                return false;
+            }
+            size_t len = megh_vec_len(out);
+            megh_vec_push(arena, out, 0);
+            *out_decoded = (MeghStr8){out, len};
+            return true;
+        }
+        if (chunk_sz > raw_body.len - pos || pos + chunk_sz + 2 > raw_body.len) {
+            return false;
+        }
+        for (size_t i = 0; i < chunk_sz; i++) {
+            megh_vec_push(arena, out, raw_body.data[pos + i]);
+        }
+        pos += chunk_sz;
+        if (raw_body.data[pos] != '\r' || raw_body.data[pos + 1] != '\n') {
+            return false;
+        }
+        pos += 2;
+    }
+}
+
+static bool http_has_ctl(MeghStr8 s) {
+    for (size_t i = 0; i < s.len; i++) {
+        uint8_t c = s.data[i];
+        if (c < 0x20 || c == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
                              MeghHttpReq *out_req) {
     if (!arena || !out_req || !raw.data || raw.len == 0) {
@@ -478,13 +585,11 @@ bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
     }
 
     ptrdiff_t hdr_end = megh_str8_find(raw, MEGH_STR("\r\n\r\n"));
-    size_t body_off = raw.len;
-    MeghStr8 head = raw;
-    if (hdr_end >= 0) {
-        head = megh_str8_slice(raw, 0, (size_t)hdr_end);
-        body_off = (size_t)hdr_end + 4;
+    if (hdr_end < 0) {
+        return false;
     }
-    out_req->body = megh_str8_slice(raw, body_off, raw.len);
+    MeghStr8 head = megh_str8_slice(raw, 0, (size_t)hdr_end);
+    MeghStr8 raw_body = megh_str8_slice(raw, (size_t)hdr_end + 4, raw.len);
 
     ptrdiff_t line_end = megh_str8_find(head, MEGH_STR("\r\n"));
     MeghStr8 req_line =
@@ -503,6 +608,12 @@ bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
     out_req->path = megh_str8_slice(rest, 0, (size_t)sp2);
     out_req->version = megh_str8_slice(rest, (size_t)sp2 + 1, rest.len);
 
+    if (http_has_ctl(out_req->method) || http_has_ctl(out_req->path) ||
+        (!megh_str8_eq(out_req->version, MEGH_STR("HTTP/1.1")) &&
+         !megh_str8_eq(out_req->version, MEGH_STR("HTTP/1.0")))) {
+        return false;
+    }
+
     if (line_end >= 0) {
         size_t pos = (size_t)line_end + 2;
         while (pos < head.len) {
@@ -511,18 +622,46 @@ bool megh_http_parse_request(MeghArena *arena, MeghStr8 raw,
             MeghStr8 line =
                 next >= 0 ? megh_str8_slice(rem, 0, (size_t)next) : rem;
             ptrdiff_t colon = megh_str8_find(line, MEGH_STR(":"));
-            if (colon > 0) {
-                MeghStr8 k = megh_str8_trim(megh_str8_slice(line, 0, (size_t)colon));
-                MeghStr8 v = megh_str8_trim(
-                    megh_str8_slice(line, (size_t)colon + 1, line.len));
-                const char *v_cstr = megh_str8_to_cstr(arena, v);
-                megh_map_set(out_req->headers, k, (void *)v_cstr);
+            if (colon <= 0) {
+                return false;
             }
+            MeghStr8 k = megh_str8_trim(megh_str8_slice(line, 0, (size_t)colon));
+            MeghStr8 v = megh_str8_trim(
+                megh_str8_slice(line, (size_t)colon + 1, line.len));
+            if (k.len == 0 || http_has_ctl(k) || http_has_ctl(v)) {
+                return false;
+            }
+            MeghStr8 k_low = http_lower_ascii(arena, k);
+            const char *v_cstr = megh_str8_to_cstr(arena, v);
+            megh_map_set(out_req->headers, k_low, (void *)v_cstr);
             if (next < 0) {
                 break;
             }
             pos += (size_t)next + 2;
         }
+    }
+
+    bool found_te = false;
+    const char *te = (const char *)megh_map_get(
+        out_req->headers, MEGH_STR("transfer-encoding"), &found_te);
+    bool found_cl = false;
+    const char *cl = (const char *)megh_map_get(
+        out_req->headers, MEGH_STR("content-length"), &found_cl);
+
+    if (found_te && te) {
+        MeghStr8 te_low = http_lower_ascii(arena, megh_str8_from_cstr(te));
+        if (megh_str8_find(te_low, MEGH_STR("chunked")) >= 0) {
+            return http_decode_chunked(arena, raw_body, &out_req->body);
+        }
+    }
+    if (found_cl && cl) {
+        size_t cl_val = 0;
+        if (!http_parse_u64_strict(cl, &cl_val) || raw_body.len < cl_val) {
+            return false;
+        }
+        out_req->body = megh_str8_slice(raw_body, 0, cl_val);
+    } else {
+        out_req->body = raw_body;
     }
     return true;
 }

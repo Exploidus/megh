@@ -26,6 +26,12 @@ typedef SOCKET megh_os_sock_t;
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/epoll.h>
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#include <sys/event.h>
+#include <sys/time.h>
+#endif
 typedef int megh_os_sock_t;
 #define MEGH_OS_INVALID_SOCK (-1)
 #define megh_os_close close
@@ -288,4 +294,335 @@ int megh_poll(MeghPollFd *fds, size_t count, int timeout_ms) {
     }
     free(pfds);
     return rc;
+}
+
+typedef struct MeghLoopSlot {
+    MeghSock sock;
+    void *user_data;
+    int events;
+    bool active;
+} MeghLoopSlot;
+
+struct MeghEventLoop {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    int backend_fd;
+#endif
+    MeghLoopSlot *slots;
+    size_t cap;
+    int max_events;
+};
+
+static ptrdiff_t megh__loop_find_slot(const MeghEventLoop *loop, MeghSock sock) {
+    for (size_t i = 0; i < loop->cap; i++) {
+        if (loop->slots[i].active && loop->slots[i].sock.fd == sock.fd) {
+            return (ptrdiff_t)i;
+        }
+    }
+    return -1;
+}
+
+static ptrdiff_t megh__loop_alloc_slot(MeghEventLoop *loop) {
+    for (size_t i = 0; i < loop->cap; i++) {
+        if (!loop->slots[i].active) {
+            return (ptrdiff_t)i;
+        }
+    }
+    size_t new_cap = loop->cap ? loop->cap * 2 : 64;
+    MeghLoopSlot *grown =
+        (MeghLoopSlot *)realloc(loop->slots, new_cap * sizeof(MeghLoopSlot));
+    if (!grown) {
+        return -1;
+    }
+    memset(grown + loop->cap, 0, (new_cap - loop->cap) * sizeof(MeghLoopSlot));
+    size_t idx = loop->cap;
+    loop->slots = grown;
+    loop->cap = new_cap;
+    return (ptrdiff_t)idx;
+}
+
+MeghEventLoop *megh_loop_create(int max_events) {
+    if (max_events <= 0) {
+        max_events = 64;
+    }
+    MeghEventLoop *loop = (MeghEventLoop *)calloc(1, sizeof(MeghEventLoop));
+    if (!loop) {
+        return NULL;
+    }
+    loop->max_events = max_events;
+    loop->cap = 64;
+    loop->slots = (MeghLoopSlot *)calloc(loop->cap, sizeof(MeghLoopSlot));
+    if (!loop->slots) {
+        free(loop);
+        return NULL;
+    }
+#if defined(__linux__)
+    loop->backend_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (loop->backend_fd < 0) {
+        free(loop->slots);
+        free(loop);
+        return NULL;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    loop->backend_fd = kqueue();
+    if (loop->backend_fd < 0) {
+        free(loop->slots);
+        free(loop);
+        return NULL;
+    }
+#endif
+    return loop;
+}
+
+void megh_loop_destroy(MeghEventLoop *loop) {
+    if (!loop) {
+        return;
+    }
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    if (loop->backend_fd >= 0) {
+        close(loop->backend_fd);
+    }
+#endif
+    free(loop->slots);
+    free(loop);
+}
+
+bool megh_loop_add(MeghEventLoop *loop, MeghSock sock, int events,
+                   void *user_data) {
+    if (!loop || !sock.valid || megh__loop_find_slot(loop, sock) >= 0) {
+        return false;
+    }
+    ptrdiff_t idx = megh__loop_alloc_slot(loop);
+    if (idx < 0) {
+        return false;
+    }
+#if defined(__linux__)
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    if (events & MEGH_POLL_IN) {
+        ev.events |= EPOLLIN;
+    }
+    if (events & MEGH_POLL_OUT) {
+        ev.events |= EPOLLOUT;
+    }
+    ev.data.u32 = (uint32_t)idx;
+    if (epoll_ctl(loop->backend_fd, EPOLL_CTL_ADD, (int)sock.fd, &ev) != 0) {
+        return false;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    struct kevent kev[2];
+    int n = 0;
+    if (events & MEGH_POLL_IN) {
+        EV_SET(&kev[n++], (uintptr_t)sock.fd, EVFILT_READ, EV_ADD | EV_ENABLE,
+               0, 0, (void *)(uintptr_t)idx);
+    }
+    if (events & MEGH_POLL_OUT) {
+        EV_SET(&kev[n++], (uintptr_t)sock.fd, EVFILT_WRITE, EV_ADD | EV_ENABLE,
+               0, 0, (void *)(uintptr_t)idx);
+    }
+    if (n > 0 && kevent(loop->backend_fd, kev, n, NULL, 0, NULL) != 0) {
+        return false;
+    }
+#endif
+    loop->slots[idx].sock = sock;
+    loop->slots[idx].events = events;
+    loop->slots[idx].user_data = user_data;
+    loop->slots[idx].active = true;
+    return true;
+}
+
+bool megh_loop_mod(MeghEventLoop *loop, MeghSock sock, int events,
+                   void *user_data) {
+    if (!loop || !sock.valid) {
+        return false;
+    }
+    ptrdiff_t idx = megh__loop_find_slot(loop, sock);
+    if (idx < 0) {
+        return false;
+    }
+#if defined(__linux__)
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    if (events & MEGH_POLL_IN) {
+        ev.events |= EPOLLIN;
+    }
+    if (events & MEGH_POLL_OUT) {
+        ev.events |= EPOLLOUT;
+    }
+    ev.data.u32 = (uint32_t)idx;
+    if (epoll_ctl(loop->backend_fd, EPOLL_CTL_MOD, (int)sock.fd, &ev) != 0) {
+        return false;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    struct kevent kev[2];
+    EV_SET(&kev[0], (uintptr_t)sock.fd, EVFILT_READ,
+           (events & MEGH_POLL_IN) ? (EV_ADD | EV_ENABLE) : EV_DELETE, 0, 0,
+           (void *)(uintptr_t)idx);
+    EV_SET(&kev[1], (uintptr_t)sock.fd, EVFILT_WRITE,
+           (events & MEGH_POLL_OUT) ? (EV_ADD | EV_ENABLE) : EV_DELETE, 0, 0,
+           (void *)(uintptr_t)idx);
+    for (int i = 0; i < 2; i++) {
+        (void)kevent(loop->backend_fd, &kev[i], 1, NULL, 0, NULL);
+    }
+#endif
+    loop->slots[idx].events = events;
+    loop->slots[idx].user_data = user_data;
+    return true;
+}
+
+bool megh_loop_del(MeghEventLoop *loop, MeghSock sock) {
+    if (!loop || !sock.valid) {
+        return false;
+    }
+    ptrdiff_t idx = megh__loop_find_slot(loop, sock);
+    if (idx < 0) {
+        return false;
+    }
+#if defined(__linux__)
+    epoll_ctl(loop->backend_fd, EPOLL_CTL_DEL, (int)sock.fd, NULL);
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    struct kevent kev[2];
+    EV_SET(&kev[0], (uintptr_t)sock.fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    EV_SET(&kev[1], (uintptr_t)sock.fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    for (int i = 0; i < 2; i++) {
+        (void)kevent(loop->backend_fd, &kev[i], 1, NULL, 0, NULL);
+    }
+#endif
+    loop->slots[idx].active = false;
+    return true;
+}
+
+int megh_loop_wait(MeghEventLoop *loop, MeghLoopEvent *out_events, int max_out,
+                   int timeout_ms) {
+    if (!loop || !out_events || max_out <= 0) {
+        return -1;
+    }
+#if defined(__linux__)
+    int cap = max_out < loop->max_events ? max_out : loop->max_events;
+    struct epoll_event *evs =
+        (struct epoll_event *)calloc((size_t)cap, sizeof(struct epoll_event));
+    if (!evs) {
+        return -1;
+    }
+    int n = epoll_wait(loop->backend_fd, evs, cap, timeout_ms);
+    int out_n = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t idx = evs[i].data.u32;
+        if (idx >= loop->cap || !loop->slots[idx].active) {
+            continue;
+        }
+        int rev = 0;
+        if (evs[i].events & EPOLLIN) {
+            rev |= MEGH_POLL_IN;
+        }
+        if (evs[i].events & EPOLLOUT) {
+            rev |= MEGH_POLL_OUT;
+        }
+        if (evs[i].events & (EPOLLERR | EPOLLHUP)) {
+            rev |= MEGH_POLL_ERR;
+        }
+        out_events[out_n].sock = loop->slots[idx].sock;
+        out_events[out_n].user_data = loop->slots[idx].user_data;
+        out_events[out_n].revents = rev;
+        out_n++;
+    }
+    free(evs);
+    return n < 0 ? -1 : out_n;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    int cap = max_out < loop->max_events ? max_out : loop->max_events;
+    struct kevent *kevs =
+        (struct kevent *)calloc((size_t)cap, sizeof(struct kevent));
+    if (!kevs) {
+        return -1;
+    }
+    struct timespec ts;
+    struct timespec *tsp = NULL;
+    if (timeout_ms >= 0) {
+        ts.tv_sec = timeout_ms / 1000;
+        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+        tsp = &ts;
+    }
+    int n = kevent(loop->backend_fd, NULL, 0, kevs, cap, tsp);
+    int out_n = 0;
+    for (int i = 0; i < n; i++) {
+        size_t idx = (size_t)(uintptr_t)kevs[i].udata;
+        if (idx >= loop->cap || !loop->slots[idx].active) {
+            continue;
+        }
+        int rev = 0;
+        if (kevs[i].filter == EVFILT_READ) {
+            rev |= MEGH_POLL_IN;
+        }
+        if (kevs[i].filter == EVFILT_WRITE) {
+            rev |= MEGH_POLL_OUT;
+        }
+        if (kevs[i].flags & (EV_EOF | EV_ERROR)) {
+            rev |= MEGH_POLL_ERR;
+        }
+        out_events[out_n].sock = loop->slots[idx].sock;
+        out_events[out_n].user_data = loop->slots[idx].user_data;
+        out_events[out_n].revents = rev;
+        out_n++;
+    }
+    free(kevs);
+    return n < 0 ? -1 : out_n;
+#else
+    size_t active_n = 0;
+    for (size_t i = 0; i < loop->cap; i++) {
+        if (loop->slots[i].active) {
+            active_n++;
+        }
+    }
+    if (active_n == 0) {
+        return 0;
+    }
+    WSAPOLLFD *pfds = (WSAPOLLFD *)calloc(active_n, sizeof(WSAPOLLFD));
+    size_t *slot_map = (size_t *)calloc(active_n, sizeof(size_t));
+    if (!pfds || !slot_map) {
+        free(pfds);
+        free(slot_map);
+        return -1;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < loop->cap; i++) {
+        if (!loop->slots[i].active) {
+            continue;
+        }
+        pfds[k].fd = megh__to_os_sock(loop->slots[i].sock);
+        if (loop->slots[i].events & MEGH_POLL_IN) {
+            pfds[k].events |= POLLIN;
+        }
+        if (loop->slots[i].events & MEGH_POLL_OUT) {
+            pfds[k].events |= POLLOUT;
+        }
+        slot_map[k] = i;
+        k++;
+    }
+    int rc = WSAPoll(pfds, (ULONG)active_n, timeout_ms);
+    int out_n = 0;
+    if (rc > 0) {
+        for (size_t i = 0; i < active_n && out_n < max_out; i++) {
+            if (!pfds[i].revents) {
+                continue;
+            }
+            int rev = 0;
+            if (pfds[i].revents & POLLIN) {
+                rev |= MEGH_POLL_IN;
+            }
+            if (pfds[i].revents & POLLOUT) {
+                rev |= MEGH_POLL_OUT;
+            }
+            if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                rev |= MEGH_POLL_ERR;
+            }
+            size_t idx = slot_map[i];
+            out_events[out_n].sock = loop->slots[idx].sock;
+            out_events[out_n].user_data = loop->slots[idx].user_data;
+            out_events[out_n].revents = rev;
+            out_n++;
+        }
+    }
+    free(pfds);
+    free(slot_map);
+    return rc < 0 ? -1 : out_n;
+#endif
 }
