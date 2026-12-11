@@ -5,6 +5,9 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #endif
 
 #include "megh.h"
@@ -23,6 +26,9 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
