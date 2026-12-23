@@ -402,7 +402,7 @@ static void json_write_val(MeghArena *arena, MeghVec(char) *buf,
         break;
     case MEGH_JSON_NUMBER: {
         char num[64];
-        int n = snprintf(num, sizeof(num), "%.15g", v->as.number);
+        int n = snprintf(num, sizeof(num), "%.17g", v->as.number);
         if (n > 0) {
             json_buf_push_str(arena, buf, num, (size_t)n);
         }
@@ -455,10 +455,14 @@ MeghStr8 megh_json_stringify(MeghArena *arena, const MeghJsonVal *val) {
  * CLI Flag Parser
  */
 
-bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
-                    const char **out_err) {
+bool megh_cli_parse_pos(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
+                        const char **pos_out, size_t pos_cap, size_t *pos_count,
+                        const char **out_err) {
     if (out_err) {
         *out_err = NULL;
+    }
+    if (pos_count) {
+        *pos_count = 0;
     }
     if (!argv || (!opts && opt_count > 0)) {
         if (out_err) {
@@ -466,12 +470,14 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
         }
         return false;
     }
+    bool after_dashdash = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
-        if (strcmp(arg, "--") == 0) {
-            break;
+        if (!after_dashdash && strcmp(arg, "--") == 0) {
+            after_dashdash = true;
+            continue;
         }
-        if (strncmp(arg, "--", 2) == 0) {
+        if (!after_dashdash && strncmp(arg, "--", 2) == 0) {
             const char *name = arg + 2;
             const char *eq = strchr(name, '=');
             size_t nlen = eq ? (size_t)(eq - name) : strlen(name);
@@ -503,7 +509,7 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
                 }
                 return false;
             }
-        } else if (arg[0] == '-' && arg[1] != '\0') {
+        } else if (!after_dashdash && arg[0] == '-' && arg[1] != '\0') {
             for (size_t k = 1; arg[k] != '\0'; k++) {
                 char ch = arg[k];
                 bool matched = false;
@@ -534,9 +540,22 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
                     return false;
                 }
             }
+        } else {
+            if (pos_out && pos_count && *pos_count < pos_cap) {
+                pos_out[*pos_count] = arg;
+            }
+            if (pos_count) {
+                (*pos_count)++;
+            }
         }
     }
     return true;
+}
+
+bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
+                    const char **out_err) {
+    return megh_cli_parse_pos(argc, argv, opts, opt_count, NULL, 0, NULL,
+                              out_err);
 }
 
 /*

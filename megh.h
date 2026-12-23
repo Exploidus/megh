@@ -29,23 +29,7 @@ extern "C" {
 #define MEGH_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define MEGH_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MEGH_MAX(a, b) ((a) > (b) ? (a) : (b))
-#define MEGH_CLAMP(x, lo, hi) MEGH_MIN(MEGH_MAX((x), (lo)), (hi))
 #define MEGH_ALIGN_UP(n, align) (((n) + ((align) - 1)) & ~((align) - 1))
-
-/* Scope guard: runs `end` automatically when exiting the block. */
-#define MEGH_SCOPE(begin_expr, end_expr)                                        \
-    for (int _megh_once = ((begin_expr), 0); !_megh_once;                        \
-         (_megh_once = 1), (end_expr))
-
-#if defined(__GNUC__) || defined(__clang__)
-#define MEGH_UNUSED __attribute__((unused))
-#define MEGH_LIKELY(x) __builtin_expect(!!(x), 1)
-#define MEGH_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#else
-#define MEGH_UNUSED
-#define MEGH_LIKELY(x) (x)
-#define MEGH_UNLIKELY(x) (x)
-#endif
 
 /* 
  *  Arena & Scratch Allocators (Zero-Leak Linear Memory)
@@ -91,8 +75,8 @@ static inline void *megh__push_array_fn(MeghArena *arena, size_t elem_size,
 MeghTemp megh_temp_begin(MeghArena *arena);
 void megh_temp_end(MeghTemp temp);
 
-#define MEGH_SCRATCH_SCOPE(arena)                                               \
-    for (MeghTemp _megh_tmp = megh_temp_begin(arena); _megh_tmp.arena != NULL;     \
+#define MEGH_SCRATCH_SCOPE(_megh_a)                                             \
+    for (MeghTemp _megh_tmp = megh_temp_begin(_megh_a); _megh_tmp.arena != NULL; \
          megh_temp_end(_megh_tmp), _megh_tmp.arena = NULL)
 
 /* 
@@ -160,17 +144,29 @@ void *megh__vec_grow(void *vec, MeghArena *arena, size_t elem_size,
 #else
 #define megh__vec_cast(v, expr) (expr)
 #endif
-#define megh_vec_push(arena, v, val)                                            \
+static inline void megh__set_bool(bool *out, bool v) {
+    if (out) {
+        *out = v;
+    }
+}
+#define megh_vec_try_push(arena, v, val, out_ok)                                \
     do {                                                                       \
-        if (!(v) || megh_vec_len(v) >= megh_vec_cap(v)) {                        \
+        bool _megh_ok = true;                                                  \
+        if (!(v) || megh_vec_len(v) >= megh_vec_cap(v)) {                      \
             void *_megh_g = megh__vec_grow((v), (arena), sizeof(*(v)), 1);     \
             if (!_megh_g) {                                                    \
-                break;                                                         \
+                _megh_ok = false;                                              \
+            } else {                                                           \
+                (v) = megh__vec_cast(v, _megh_g);                              \
             }                                                                  \
-            (v) = megh__vec_cast(v, _megh_g);                                  \
         }                                                                      \
-        (v)[megh_vec_hdr(v)->len++] = (val);                                    \
+        if (_megh_ok) {                                                        \
+            (v)[megh_vec_hdr(v)->len++] = (val);                               \
+        }                                                                      \
+        megh__set_bool((out_ok), _megh_ok);                                    \
     } while (0)
+#define megh_vec_push(arena, v, val)                                            \
+    megh_vec_try_push((arena), (v), (val), (bool *)NULL)
 #if defined(__GNUC__) || defined(__clang__)
 #define megh_vec_pop(v)                                                         \
     __extension__({                                                            \
@@ -363,6 +359,9 @@ typedef struct MeghCliOpt {
 
 bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
                     const char **out_err);
+bool megh_cli_parse_pos(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
+                        const char **pos_out, size_t pos_cap, size_t *pos_count,
+                        const char **out_err);
 
 /*
  * Cross-Platform Subprocess & Directory Traversal
@@ -3227,7 +3226,7 @@ static void json_write_val(MeghArena *arena, MeghVec(char) *buf,
         break;
     case MEGH_JSON_NUMBER: {
         char num[64];
-        int n = snprintf(num, sizeof(num), "%.15g", v->as.number);
+        int n = snprintf(num, sizeof(num), "%.17g", v->as.number);
         if (n > 0) {
             json_buf_push_str(arena, buf, num, (size_t)n);
         }
@@ -3280,10 +3279,14 @@ MeghStr8 megh_json_stringify(MeghArena *arena, const MeghJsonVal *val) {
  * CLI Flag Parser
  */
 
-bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
-                    const char **out_err) {
+bool megh_cli_parse_pos(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
+                        const char **pos_out, size_t pos_cap, size_t *pos_count,
+                        const char **out_err) {
     if (out_err) {
         *out_err = NULL;
+    }
+    if (pos_count) {
+        *pos_count = 0;
     }
     if (!argv || (!opts && opt_count > 0)) {
         if (out_err) {
@@ -3291,12 +3294,14 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
         }
         return false;
     }
+    bool after_dashdash = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
-        if (strcmp(arg, "--") == 0) {
-            break;
+        if (!after_dashdash && strcmp(arg, "--") == 0) {
+            after_dashdash = true;
+            continue;
         }
-        if (strncmp(arg, "--", 2) == 0) {
+        if (!after_dashdash && strncmp(arg, "--", 2) == 0) {
             const char *name = arg + 2;
             const char *eq = strchr(name, '=');
             size_t nlen = eq ? (size_t)(eq - name) : strlen(name);
@@ -3328,7 +3333,7 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
                 }
                 return false;
             }
-        } else if (arg[0] == '-' && arg[1] != '\0') {
+        } else if (!after_dashdash && arg[0] == '-' && arg[1] != '\0') {
             for (size_t k = 1; arg[k] != '\0'; k++) {
                 char ch = arg[k];
                 bool matched = false;
@@ -3359,9 +3364,22 @@ bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
                     return false;
                 }
             }
+        } else {
+            if (pos_out && pos_count && *pos_count < pos_cap) {
+                pos_out[*pos_count] = arg;
+            }
+            if (pos_count) {
+                (*pos_count)++;
+            }
         }
     }
     return true;
+}
+
+bool megh_cli_parse(int argc, char **argv, MeghCliOpt *opts, size_t opt_count,
+                    const char **out_err) {
+    return megh_cli_parse_pos(argc, argv, opts, opt_count, NULL, 0, NULL,
+                              out_err);
 }
 
 /*

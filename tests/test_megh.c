@@ -106,6 +106,20 @@ static void test_str8_and_vec_and_map(void) {
     megh_vec_push(arena, ld_vec, 1.5L);
     assert(((uintptr_t)ld_vec % 16) == 0);
 
+    bool push_ok = false;
+    MeghVec(int) try_vec = NULL;
+    megh_vec_try_push(arena, try_vec, 7, &push_ok);
+    assert(push_ok && megh_vec_len(try_vec) == 1 && try_vec[0] == 7);
+    MeghVec(int) oom_vec = NULL;
+    megh_vec_try_push(NULL, oom_vec, 9, &push_ok);
+    assert(!push_ok && oom_vec == NULL);
+
+    MeghArena *a = arena;
+    MEGH_SCRATCH_SCOPE(a) {
+        char *scratch = (char *)megh_arena_alloc(a, 16);
+        assert(scratch != NULL);
+    }
+
     assert(megh_map_create(arena, SIZE_MAX) == NULL);
 
     MeghMap *map = megh_map_create(arena, 8);
@@ -171,7 +185,8 @@ static void test_file_io(void) {
     MeghArena *arena = megh_arena_create(4096);
     const char *path = "megh_test_tmp.txt";
     MeghStr8 payload = MEGH_STR("megh-c11-zero-bloat\n");
-    assert(megh_file_write_all(path, payload));
+    bool written = megh_file_write_all(path, payload);
+    assert(written);
 
     bool ok = false;
     MeghStr8 read_back = megh_file_read_all(arena, path, &ok);
@@ -319,6 +334,13 @@ static void test_json_and_cli_parsers(void) {
     assert(megh_str8_eq(uval->as.str,
                         MEGH_STR("A\xc3\xa9\xf0\x9f\x98\x80")));
 
+    bool dok = false;
+    MeghJsonVal *dval =
+        megh_json_parse(arena, MEGH_STR("0.30000000000000004"), &dok);
+    assert(dok && dval && dval->type == MEGH_JSON_NUMBER);
+    MeghStr8 dstr = megh_json_stringify(arena, dval);
+    assert(megh_str8_eq(dstr, MEGH_STR("0.30000000000000004")));
+
     char *argv_fake[] = {"prog", "--port=8080", "-vf", "--", "pos.txt"};
     MeghCliOpt opts[] = {
         {"port", 'p', true, NULL, false},
@@ -326,9 +348,14 @@ static void test_json_and_cli_parsers(void) {
         {"force", 'f', false, NULL, false},
     };
     const char *err = NULL;
-    assert(megh_cli_parse(5, argv_fake, opts, MEGH_ARRAY_LEN(opts), &err));
+    const char *pos[4] = {0};
+    size_t pos_count = 0;
+    bool cli_ok = megh_cli_parse_pos(5, argv_fake, opts, MEGH_ARRAY_LEN(opts),
+                                     pos, 4, &pos_count, &err);
+    assert(cli_ok);
     assert(opts[0].present && strcmp(opts[0].value, "8080") == 0);
     assert(opts[1].present && opts[2].present);
+    assert(pos_count == 1 && strcmp(pos[0], "pos.txt") == 0);
     megh_arena_destroy(arena);
 }
 
@@ -345,7 +372,8 @@ static void test_dir_proc_http_and_logger(void) {
 #endif
     MeghStr8 out = {NULL, 0};
     int code = -1;
-    assert(megh_proc_run(cmd, arena, &out, &code));
+    bool proc_ok = megh_proc_run(cmd, arena, &out, &code);
+    assert(proc_ok);
     assert(code == 0 && megh_str8_find(out, MEGH_STR("megh_proc_ok")) >= 0);
 
     MeghStr8 raw_req = MEGH_STR(
